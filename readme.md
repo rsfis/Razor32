@@ -22,9 +22,10 @@
 - Easy to create your own apps in a Inside IDE and share them within a local network
 
 ## Case
-Designed using Blender, the Case comes with 4 parts: The lower box, upper box, hinges and screws. Made using PLA material.
-<img width="1920" height="1080" alt="showcase" src="https://github.com/user-attachments/assets/b38d05f8-6946-4924-aa4b-648328f9abd5" />
-<img width="1920" height="1080" alt="showcase2" src="https://github.com/user-attachments/assets/1353ff8d-b118-446b-86f4-7a9aedf1dd68" />
+Designed using Blender and Fusion360, the Case comes with 2 parts: The lower box and lid. Print using PLA material.
+<img width="1920" height="1080" alt="showcase1" src="https://github.com/user-attachments/assets/9f8fb8b2-1c48-4313-a475-5d98bf5664b8" />
+<img width="1920" height="1080" alt="showcase2" src="https://github.com/user-attachments/assets/9ee80f2c-4026-4cf4-a495-fd0dc872b282" />
+<img width="1920" height="1080" alt="showcase3" src="https://github.com/user-attachments/assets/f7a18064-39c8-4bf1-9336-2c8e3de408e6" />
 
 ## PCB
 The PCBs were made using KiCad. The board contains the sockets for esp32 and screen and a 3x10 matricial keyboard using push buttons.
