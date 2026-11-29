@@ -20,6 +20,10 @@
 #include <stdio.h>
 #include <math.h>
 #include <new>
+#include <Update.h>
+#include <esp_http_client.h>
+#include <esp_crt_bundle.h>
+#include <unzipLIB.h>   // biblioteca "UnzipLIB" (bitbank2): Library Manager
 
 // Arduino compiles with -Os (size). Pixel loops (shapes, fonts, frame copy) want speed.
 #pragma GCC optimize ("O3")
@@ -39,16 +43,30 @@
 //X9   47
 //X10  7
 
-#define KERNEL_VERSION "v0.5.13"
+#define KERNEL_VERSION "v0.6.21"
+
+// ----- OTA via GitHub Releases -----
+#ifndef OTA_REPO
+#define OTA_REPO "rsfis/razor32"            // swap for a test repo to rehearse
+#endif
+#define OTA_SENTINEL "::ota::"              // "program" that closes the Lua VM and leaves the kernel owning the display
+#define OTA_FW_ASSET "razoros_firmware.bin" // mandatory in the release
+#define OTA_ZIP_ASSET "razoros_microsd.zip" // optional (SD files)
+#define OTA_API_URL "https://api.github.com/repos/" OTA_REPO "/releases/latest"
+#define OTA_JSON_MAX 49152
+#define JSON_MERGE_CAP 8192
+#define OTA_TLS_MIN_FREE (60 * 1024)   // minimum free internal RAM for TLS (handshake + 2 buffers of 16 KB) with the 12 KB task: below this, check with the Lua VM closed
+static void otaBootCheck();   // used by syncTime()
 
 #define LUA_HEAP_LIMIT (7 * 1024 * 1024)
 // Task stacks live in INTERNAL RAM. The Lua task used to take 48 KB (and the boot animation task another 48 KB for a trivial
 // loop). Every KB here is a KB the 3D buffers (z + 2 colors, ~75 KB each) can use. The Lua task logs its stack high-water mark
 // when a program ends ("[LUA] stack ..."): if "min free" is always > 8 KB you can lower LUA_TASK_STACK further.
 #ifndef LUA_TASK_STACK
-#define LUA_TASK_STACK 16384
+#define LUA_TASK_STACK 8192   // sys.lua uses only ~3.5 KB (log "[LUA] stack ... min free"); frees internal RAM for the OTA check TLS
 #endif
 #define BOOT_TASK_STACK 6144
+#define KERNEL_TASK_STACK 12288   // the OTA check (TLS) runs in kernelTask: needs more stack than the old 8 KB
 
 #define SD_CS 4
 
@@ -143,9 +161,9 @@ const char* ntpServer = "pool.ntp.org";
 long gmtOffset_sec = -3 * 3600;  // UTC-3
 const int daylightOffset_sec = 0;
 
-StaticJsonDocument<1024> BiosConfiguration;
-StaticJsonDocument<1024> SystemConfiguration;
-StaticJsonDocument<1024> UserConfiguration;
+StaticJsonDocument<2048> BiosConfiguration;
+StaticJsonDocument<2048> SystemConfiguration;
+StaticJsonDocument<2048> UserConfiguration;
 
 struct Sprite;
 
@@ -173,18 +191,18 @@ struct Model;           // defined later in R3D engine
 struct MeshletBuild;    // defined later
 struct RzMesh;          // packed mesh header from .rzobj
 struct LuaModel3D;      // Lua userdata wrapper
-struct TexCell { int x0, y0; int r0, r1, cx0, cx1; uint32_t e00, e10, e01, e11; };   // cache da célula 2x2 do filtro de textura (ver texel3c)
-// (no topo: o Arduino gera protótipos das funções FORCE_INLINE antes dos tipos definidos mais abaixo)
-// Hi-Z de UMA faixa (cada contexto de raster tem o seu: sem compartilhamento entre núcleos).
-// t[] guarda, por tile 8x8, o MENOR z já gravado (z = 1/w escalado; maior = mais perto). Como o z-buffer só cresce, um Hi-Z
-// velho continua conservador: nunca oclui algo visível. Tile com algum pixel ainda vazio tem mínimo 0 e nunca oclui.
+struct TexCell { int x0, y0; int r0, r1, cx0, cx1; uint32_t e00, e10, e01, e11; };   // cache of the texture filter's 2x2 cell (see texel3c)
+// (at the top: Arduino generates prototypes of FORCE_INLINE functions before the types defined further below)
+// Hi-Z of ONE band (each raster context has its own: no sharing between cores).
+// t[] holds, per 8x8 tile, the SMALLEST z already written (z = scaled 1/w; larger = closer). Since the z-buffer only grows, a stale
+// Hi-Z remains conservative: it never occludes anything visible. A tile with any still-empty pixel has minimum 0 and never occludes.
 struct HiZ {
   uint16_t* t;
-  int tw;              // tiles por linha
-  int y0, y1;          // faixa [y0,y1)
-  int since;           // meshlets desenhados desde a última reconstrução
-  int refresh;         // intervalo atual de reconstrução (adaptativo, persiste entre quadros: HIZ_REFRESH..HIZ_REFRESH_MAX)
-  int hits;            // meshlets/triângulos ocluídos desde a última reconstrução
+  int tw;              // tiles per row
+  int y0, y1;          // band [y0,y1)
+  int since;           // meshlets drawn since the last rebuild
+  int refresh;         // current rebuild interval (adaptive, persists across frames: HIZ_REFRESH..HIZ_REFRESH_MAX)
+  int hits;            // occluded meshlets/triangles since the last rebuild
   bool valid;
 };
 
@@ -382,12 +400,12 @@ static uint32_t hmixStr(uint32_t h, const char* t) {
 #define CMD_MAX 128
 struct CmdRec { uint32_t h; IRect r; };
 static CmdRec gCmdBufA[CMD_MAX], gCmdBufB[CMD_MAX];
-static CmdRec* gCmdCur = gCmdBufA;       // comandos do quadro em desenho
-static CmdRec* gCmdPrev = gCmdBufB;      // comandos do quadro que o painel mostra
+static CmdRec* gCmdCur = gCmdBufA;       // commands of the frame being drawn
+static CmdRec* gCmdPrev = gCmdBufB;      // commands of the frame the panel shows
 static int gCmdN = 0, gCmdPrevN = 0;
-static bool gCmdOverflow = false;        // estourou CMD_MAX neste quadro => sem diff
+static bool gCmdOverflow = false;        // CMD_MAX exceeded in this frame => no diff
 static bool gCmdPrevValid = false;       // painel == render(gCmdPrev)
-static bool gClearedSinceUpdate = false; // o app chamou Display_ClearScreen neste quadro (sem clear nao ha garantia de diff)
+static bool gClearedSinceUpdate = false; // the app called Display_ClearScreen in this frame (without a clear the diff is not guaranteed)
 
 static void cmdRecord(uint32_t hash, int x, int y, int w, int h) {
   IRect r; r.x = 0; r.y = 0; r.w = 0; r.h = 0;
@@ -465,7 +483,7 @@ static volatile int gLastShownIdx = -1;             // buffer of the last sent f
 static esp_timer_handle_t gBlitTimer = nullptr;
 static volatile TaskHandle_t gBlitWaiter = nullptr;
 static int gBlitMarginUs = 250;
-static LGFX_Sprite toastSpr(&tft);                  // toast pré-renderizado (internal RAM), composto nos blocos de DMA
+static LGFX_Sprite toastSpr(&tft);                  // pre-rendered toast (internal RAM), composited into the DMA blocks
 static uint16_t toastKey = 0;                       // raw value of the toast transparent color
 static bool gToastOk = false;
 
@@ -479,7 +497,7 @@ static inline void blitSleepUntil(int64_t deadlineUs) {
   if (!gBlitTimer) return;
   const int64_t d = deadlineUs - (int64_t)gBlitMarginUs - esp_timer_get_time();
   if (d > 150) {
-    esp_timer_stop(gBlitTimer);        // garante timer parado e sem notificação velha pendente
+    esp_timer_stop(gBlitTimer);        // ensures the timer is stopped and no stale notification is pending
     ulTaskNotifyTake(pdTRUE, 0);
     if (esp_timer_start_once(gBlitTimer, (uint64_t)d) == ESP_OK)
       ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
@@ -489,7 +507,7 @@ static inline void blitSleepUntil(int64_t deadlineUs) {
 #endif
 }
 
-// Sobrepõe o toast nas linhas [y0, y0+rows) do bloco (que cobre as colunas [x0, x0+w)). Pixel == toastKey = transparente.
+// Overlays the toast on rows [y0, y0+rows) of the block (which covers columns [x0, x0+w)). Pixel == toastKey = transparent.
 static void compositeToast(uint16_t* buf, int x0, int y0, int w, int rows) {
   const int ty0 = max(y0, TOAST_Y), ty1 = min(y0 + rows, TOAST_Y + TOAST_H);
   const int tx0 = max(x0, TOAST_X), tx1 = min(x0 + w, TOAST_X + TOAST_W);
@@ -503,12 +521,12 @@ static void compositeToast(uint16_t* buf, int x0, int y0, int w, int rows) {
   }
 }
 
-// Amplia 1 linha do 3D (n pixels) pra 2n pixels. PAIR=true grava as DUAS linhas de saída (d32 e e32) no mesmo laço:
-// lê a linha 3D 1x e não precisa do memcpy da 1ª pra 2ª linha.
+// Upscales 1 row of the 3D (n pixels) to 2n pixels. PAIR=true writes BOTH output rows (d32 and e32) in the same loop:
+// reads the 3D row once and doesn't need the memcpy from the 1st to the 2nd row.
 template<bool PAIR>
 static inline void layerUpRow(uint32_t* __restrict d32, uint32_t* __restrict e32, const uint16_t* sp, int n) {
   int i = 0;
-  if (((uintptr_t)sp & 3) == 0) {                         // lê 2 pixels 3D por vez
+  if (((uintptr_t)sp & 3) == 0) {                         // reads 2 3D pixels at a time
     const uint32_t* s32 = (const uint32_t*)sp;
     for (; i + 1 < n; i += 2) {
       const uint32_t p = *s32++;
@@ -525,16 +543,16 @@ static inline void layerUpRow(uint32_t* __restrict d32, uint32_t* __restrict e32
   }
 }
 
-// Fundo 3D (lw x lh, ampliado 2x) nas linhas de tela [y0, y0+rows) x colunas [x0, x0+w) do bloco 'out' (w colunas por linha).
+// 3D background (lw x lh, upscaled 2x) on screen rows [y0, y0+rows) x columns [x0, x0+w) of block 'out' (w columns per row).
 static void layerBlock(uint16_t* out, const uint16_t* ls, int lw, int lh, int x0, int y0, int w, int rows) {
-  const bool fast = ((x0 | w) & 1) == 0 && x0 + w <= 2 * lw;   // x e w pares: cada pixel 3D vira 1 palavra de 32 bits
+  const bool fast = ((x0 | w) & 1) == 0 && x0 + w <= 2 * lw;   // x and w even: each 3D pixel becomes one 32-bit word
   int r = 0;
   while (r < rows) {
     int sy = (y0 + r) >> 1;
     if (sy >= lh) sy = lh - 1;
     int sy1 = (y0 + r + 1) >> 1;
     if (sy1 >= lh) sy1 = lh - 1;
-    const bool pair = (r + 1 < rows) && (sy1 == sy);          // as 2 linhas de saída vêm da mesma linha 3D
+    const bool pair = (r + 1 < rows) && (sy1 == sy);          // the 2 output rows come from the same 3D row
     uint16_t* d = out + (size_t)r * w;
     const uint16_t* sr = ls + (size_t)sy * lw;
     if (fast) {
@@ -553,8 +571,8 @@ static void layerBlock(uint16_t* out, const uint16_t* ls, int lw, int lh, int x0
   }
 }
 
-// HUD sobre o fundo: pixels != 0 (preto = transparente, como nos sprites) do buffer 2D dentro do retângulo sujo 'h'.
-// Lê 2 pixels por vez (o HUD é quase todo transparente e vem da PSRAM): par todo zero é pulado, par todo opaco vira 1 escrita de 32 bits.
+// HUD over the background: pixels != 0 (black = transparent, as in sprites) of the 2D buffer inside dirty rectangle 'h'.
+// Reads 2 pixels at a time (the HUD is almost all transparent and comes from PSRAM): an all-zero pair is skipped, an all-opaque pair is one 32-bit write.
 static void hudOverlay(uint16_t* out, const uint16_t* fs, int stride, int x0, int y0, int w, int rows, const IRect& h) {
   const int ya = h.y > y0 ? (int)h.y : y0;
   const int yb = (h.y + h.h) < (y0 + rows) ? (int)(h.y + h.h) : (y0 + rows);
@@ -578,10 +596,10 @@ static void hudOverlay(uint16_t* out, const uint16_t* fs, int stride, int x0, in
   }
 }
 
-// O CHAMADOR PRECISA ESTAR COM gPresentMutex. Envia os retangulos rs[0..nr) do buffer 'idx' pro painel.
-// O sprite 16 bpp guarda RGB565 com bytes trocados = formato do painel, entao e DMA direto (sem converter nada).
-// Todos os retangulos vao na MESMA transacao e o pipeline (copia do proximo bloco enquanto o DMA corre) continua
-// valendo na troca de retangulo: so a 1a janela de cada retangulo espera o DMA anterior acabar.
+// THE CALLER MUST HOLD gPresentMutex. Sends rectangles rs[0..nr) of buffer 'idx' to the panel.
+// The 16 bpp sprite stores RGB565 with swapped bytes = panel format, so it's direct DMA (no conversion at all).
+// All rectangles go in the SAME transaction and the pipeline (copy the next block while DMA runs) still
+// applies across rectangles: only the 1st window of each rectangle waits for the previous DMA to finish.
 static void presentRects(int idx, const IRect* rs, int nr, int li) {
   if (nr <= 0 || !gDmaBuf[0] || !gDmaBuf[1]) return;
   gBlitWaiter = xTaskGetCurrentTaskHandle();
@@ -589,14 +607,14 @@ static void presentRects(int idx, const IRect* rs, int nr, int li) {
   const uint16_t* src = (const uint16_t*)frameBufs[idx]->getBuffer();
   const int stride = frameBufs[idx]->width();
   const bool toast = toastActive;
-  const uint16_t* lsrc = nullptr;           // camada 3D de fundo (li >= 0): o buffer 2D só tem o HUD
+  const uint16_t* lsrc = nullptr;           // 3D background layer (li >= 0): the 2D buffer only has the HUD
   int lw = 0, lh = 0;
   if (li >= 0) lsrc = r3dLayerPtr(li, &lw, &lh);
-  const DirtyList* hud = lsrc ? &bufDirty[idx] : nullptr;   // onde o HUD foi desenhado neste buffer
+  const DirtyList* hud = lsrc ? &bufDirty[idx] : nullptr;   // where the HUD was drawn in this buffer
 
   tft.startWrite();
   int cur = 0;
-  int64_t tPrev = 0, usPrev = 0;     // quando o DMA anterior comecou / quanto ele deve durar
+  int64_t tPrev = 0, usPrev = 0;     // when the previous DMA started / how long it should take
   for (int k = 0; k < nr; ++k) {
     int x = rs[k].x, y = rs[k].y, w = rs[k].w, h = rs[k].h;
     clampRectToScreen(x, y, w, h);
@@ -604,7 +622,7 @@ static void presentRects(int idx, const IRect* rs, int nr, int li) {
 
     int rowsPer = DMA_CHUNK_PIXELS / w;
     if (rowsPer < 1) rowsPer = 1;
-    const bool fullW = (w == stride);   // retangulo de largura total: as linhas sao contiguas na PSRAM
+    const bool fullW = (w == stride);   // full-width rectangle: rows are contiguous in PSRAM
 
     for (int r0 = 0; r0 < h; r0 += rowsPer) {
       const int rows = min(rowsPer, h - r0);
@@ -614,29 +632,29 @@ static void presentRects(int idx, const IRect* rs, int nr, int li) {
         layerBlock(out, lsrc, lw, lh, x, y + r0, w, rows);
         for (int k2 = 0; k2 < hud->n; ++k2) hudOverlay(out, src, stride, x, y + r0, w, rows, hud->r[k2]);
       } else if (fullW) {
-        memcpy(out, s, (size_t)rows * w * 2);                 // 1 memcpy grande em vez de 1 por linha
+        memcpy(out, s, (size_t)rows * w * 2);                 // 1 big memcpy instead of 1 per row
       } else {
         for (int r = 0; r < rows; ++r)
           memcpy(out + (size_t)r * w, s + (size_t)r * stride, (size_t)w * 2);
       }
       if (toast) compositeToast(out, x, y + r0, w, rows);
 
-      if (tPrev) blitSleepUntil(tPrev + usPrev);     // dorme enquanto o DMA do bloco anterior corre
+      if (tPrev) blitSleepUntil(tPrev + usPrev);     // sleeps while the previous block's DMA runs
       const int64_t t1 = esp_timer_get_time();
-      if (r0 == 0) {                                 // 1o bloco do retangulo: abre a janela nova
-        if (tPrev) tft.waitDMA();                    // a janela so pode mudar depois do DMA anterior terminar
+      if (r0 == 0) {                                 // 1st block of the rectangle: opens the new window
+        if (tPrev) tft.waitDMA();                    // the window can only change after the previous DMA finishes
         tft.setAddrWindow(x, y, w, h);
       }
       const int pixels = rows * w;
-      tft.writePixelsDMA((const lgfx::swap565_t*)out, pixels);   // (espera o resto do bloco anterior)
+      tft.writePixelsDMA((const lgfx::swap565_t*)out, pixels);   // (waits for the rest of the previous block)
       const int64_t t2 = esp_timer_get_time();
-      if (tPrev && r0 > 0) {                         // auto-ajuste da margem de despertar (so blocos "normais")
+      if (tPrev && r0 > 0) {                         // self-adjusts the wake margin ("normal" blocks only)
         const int64_t blocked = t2 - t1;
-        if (blocked < 40)       { if (gBlitMarginUs < 1200) gBlitMarginUs += 100; }   // acordou tarde: SPI ficou ocioso
-        else if (blocked > 450) { if (gBlitMarginUs > 120)  gBlitMarginUs -= 30;  }   // acordou cedo: girando a toa
+        if (blocked < 40)       { if (gBlitMarginUs < 1200) gBlitMarginUs += 100; }   // woke up late: SPI sat idle
+        else if (blocked > 450) { if (gBlitMarginUs > 120)  gBlitMarginUs -= 30;  }   // woke up early: spinning for nothing
       }
       tPrev = t2;
-      usPrev = ((int64_t)pixels * 16 * 1000000) / SPI_WRITE_HZ;   // 16 bits por pixel
+      usPrev = ((int64_t)pixels * 16 * 1000000) / SPI_WRITE_HZ;   // 16 bits per pixel
       cur ^= 1;
     }
   }
@@ -651,7 +669,7 @@ static inline void presentRect(int idx, int x, int y, int w, int h, int li) {
   presentRects(idx, &r, 1, li);
 }
 
-// Espera a fila de blit esvaziar (o kernel usa antes de desenhar direto no painel)
+// Waits for the blit queue to drain (the kernel uses this before drawing directly on the panel)
 static void displayWaitIdle() {
   const uint32_t t0 = millis();
   while ((gJobsPending.load() > 0 || gR3DPending.load() > 0) && (millis() - t0) < 300) vTaskDelay(1);
@@ -664,22 +682,22 @@ static void blitTask(void*) {
     xSemaphoreTake(gPresentMutex, portMAX_DELAY);
     presentRects(j.idx, j.r, j.n, j.layer);
     xSemaphoreGive(gPresentMutex);
-    if (j.layer >= 0) r3dReleaseBuf(j.layer);   // o fundo 3D já foi lido: o buffer volta pro pool do 3D
+    if (j.layer >= 0) r3dReleaseBuf(j.layer);   // the 3D background has been read: the buffer returns to the 3D pool
     gJobsPending--;
     int idx = j.idx;
-    xQueueSend(gFreeQ, &idx, portMAX_DELAY);   // devolve o buffer pro Lua
+    xQueueSend(gFreeQ, &idx, portMAX_DELAY);   // returns the buffer to Lua
   }
 }
 
-// Chamada pelo Display_UpdateScreen: manda os retangulos do buffer atual e (modo async) pega o proximo buffer livre.
+// Called by Display_UpdateScreen: sends the current buffer's rectangles and (async mode) takes the next free buffer.
 static void displaySubmit(const DirtyList& pl) {
-  if (gR3DPending.load() > 0) {                    // quadro 3D ainda em voo: o HUD tem que ir DEPOIS dele
+  if (gR3DPending.load() > 0) {                    // 3D frame still in flight: the HUD must go AFTER it
     const uint32_t t0 = millis();
     while (gR3DPending.load() > 0 && (millis() - t0) < 300) vTaskDelay(1);
   }
   const int idx = gDrawIdx;
   gLastShownIdx = idx;
-  const int li = gLayerSrcIdx;                     // camada 3D deste quadro (a posse passa pro job)
+  const int li = gLayerSrcIdx;                     // 3D layer of this frame (ownership passes to the job)
   gLayerSrcIdx = -1;
   gLastLayerIdx = li;
   if (gAsync) {
@@ -689,7 +707,7 @@ static void displaySubmit(const DirtyList& pl) {
     gJobsPending++;
     xQueueSend(gFullQ, &j, portMAX_DELAY);
     int nxt = 0;
-    xQueueReceive(gFreeQ, &nxt, portMAX_DELAY);   // se o blit esta atrasado, e aqui que o Lua espera o SPI
+    xQueueReceive(gFreeQ, &nxt, portMAX_DELAY);   // if the blit is behind, this is where Lua waits for SPI
     gDrawIdx = nxt;
     gDrawFrame = frameBufs[nxt];
   } else {
@@ -700,7 +718,7 @@ static void displaySubmit(const DirtyList& pl) {
   }
 }
 
-// Liga o motor depois do boot (os sprites da tela de boot já foram liberados, sobra PSRAM pro 2º buffer de quadro).
+// Starts the engine after boot (boot screen sprites are already freed, leaving PSRAM for the 2nd frame buffer).
 static void displayEngineBegin() {
   const int W = tft.width(), H = tft.height();
 
@@ -716,8 +734,8 @@ static void displayEngineBegin() {
 
   gPresentMutex = xSemaphoreCreateMutex();
 
-  // toast pré-renderizado: 200x26 (~10 KB). Fica na PSRAM: só é lido (por blocos) enquanto o toast está na tela,
-  // e assim libera ~10 KB de internal RAM para os buffers 3D.
+  // pre-rendered toast: 200x26 (~10 KB). Lives in PSRAM: it is only read (in blocks) while the toast is on screen,
+  // which frees ~10 KB of internal RAM for the 3D buffers.
   toastSpr.setPsram(true);
   toastSpr.setColorDepth(16);
   gToastOk = (toastSpr.createSprite(TOAST_W, TOAST_H) != nullptr);
@@ -739,7 +757,7 @@ static void displayEngineBegin() {
   frameDirtyPrev = DirtyList();
   gPendClear = DirtyList();
   gCmdN = 0; gCmdPrevN = 0; gCmdOverflow = false; gCmdPrevValid = false; gClearedSinceUpdate = false;
-  frameEverPushed = false;               // o 1º update manda a tela inteira (a tela ainda mostra o boot)
+  frameEverPushed = false;               // the 1st update sends the whole screen (the screen still shows the boot)
   gDrawIdx = 0;
   gDrawFrame = &frameBuf0;
   gLastShownIdx = -1;
@@ -748,14 +766,14 @@ static void displayEngineBegin() {
   esp_timer_create_args_t ta = {};
   ta.callback = blitTimerCb;
   ta.name = "blit";
-  if (esp_timer_create(&ta, &gBlitTimer) != ESP_OK) gBlitTimer = nullptr;   // sem timer => busy-wait
+  if (esp_timer_create(&ta, &gBlitTimer) != ESP_OK) gBlitTimer = nullptr;   // no timer => busy-wait
 #endif
 
   if (gAsync) {
     gFreeQ = xQueueCreate(2, sizeof(int));
     gFullQ = xQueueCreate(2, sizeof(PresentJob));
     int one = 1;
-    xQueueSend(gFreeQ, &one, 0);          // buffer 0 é o do Lua; o 1 começa livre
+    xQueueSend(gFreeQ, &one, 0);          // buffer 0 is Lua's; 1 starts free
     xTaskCreatePinnedToCore(blitTask, "BLIT", 5120, NULL, 2, NULL, 0);
   }
 
@@ -800,6 +818,8 @@ void syncTime(const char* ssid, const char* password) {
 
     Serial.println("Time Synchronized");
 
+    otaBootCheck();   // 1st OTA check: here there is still enough internal RAM for TLS
+
     WiFi.disconnect(true);
     WiFi.mode(WIFI_OFF);
     return;
@@ -821,7 +841,7 @@ volatile bool luaRequestExit = false;
 // ===== Alocador Lua usando PSRAM =====
 void* lua_psram_alloc(void* ud, void* ptr, size_t osize, size_t nsize) {
   (void)ud;
-  (void)osize; // NÃO confiamos mais nisso
+  (void)osize; // we NO LONGER trust this
 
   const size_t HEADER_SIZE = sizeof(size_t);
 
@@ -959,10 +979,10 @@ bool saveUserPreferences() {
   return true;
 }
 
-struct RowSpan { int16_t x0, x1, solid; };   // por linha do sprite: extensao dos pixels nao-chave (x1 < x0 = linha vazia)
+struct RowSpan { int16_t x0, x1, solid; };   // per sprite row: extent of non-key pixels (x1 < x0 = empty row)
 
-// Copia n pixels com cor-chave 0x0000 (pixel 0 = transparente). Quando origem e destino têm o mesmo alinhamento de 16 bits,
-// processa 2 pixels por vez (par todo transparente é pulado, par todo opaco é 1 escrita de 32 bits).
+// Copies n pixels with color key 0x0000 (pixel 0 = transparent). When source and destination share the same 16-bit alignment,
+// processes 2 pixels at a time (an all-transparent pair is skipped, an all-opaque pair is one 32-bit write).
 static inline void blitKeyedRow(const uint16_t* sp, uint16_t* dp, int n) {
   int i = 0;
   if ((((uintptr_t)sp ^ (uintptr_t)dp) & 2) == 0) {
@@ -982,11 +1002,11 @@ static inline void blitKeyedRow(const uint16_t* sp, uint16_t* dp, int n) {
 
 struct Sprite {
   LGFX_Sprite spr;
-  RowSpan* rows = nullptr;   // calculado 1x no load: o blit pula linhas vazias e copia trechos solidos com memcpy
-  bool opaque = false;       // nenhum pixel-chave: cobre o retangulo inteiro (permite pular a limpeza)
+  RowSpan* rows = nullptr;   // computed once on load: the blit skips empty rows and copies solid runs with memcpy
+  bool opaque = false;       // no key pixel: covers the whole rectangle (allows skipping the clear)
   uint32_t serial = 0;
 
-  float rotation = 0.0f;   // graus
+  float rotation = 0.0f;   // degrees
   int width = 0;
   int height = 0;
 
@@ -1043,7 +1063,7 @@ struct Sprite {
     opaque = false;
   }
 
-  // libera pixels e tabela de linhas (use no lugar de spr.deleteSprite())
+  // frees pixels and row table (use instead of spr.deleteSprite())
   void freeAll() {
     freeRows();
     spr.deleteSprite();
@@ -1081,8 +1101,8 @@ struct Sprite {
     rotation = graus;
   }
 
-  // 16 bpp -> 16 bpp com cor-chave 0x0000, direto nos buffers (mesmo formato: RGB565 com bytes trocados; preto = 0
-  // nos dois), sem passar pelo pipeline generico do LovyanGFX. Recorta na mao contra o quadro.
+  // 16 bpp -> 16 bpp with color key 0x0000, directly on the buffers (same format: byte-swapped RGB565; black = 0
+  // in both), without going through LovyanGFX's generic pipeline. Clips manually against the frame.
   void blitKeyed(int x, int y) {
     const uint16_t* s = (const uint16_t*)spr.getBuffer();
     uint16_t* d = (uint16_t*)frame.getBuffer();
@@ -1096,13 +1116,13 @@ struct Sprite {
     if (sx1 <= sx0 || sy1 <= sy0) return;
 
     if (rows) {
-      if (opaque && x == 0 && width == fw && sstride == fw) {     // opaco e da largura do quadro: 1 memcpy so
+      if (opaque && x == 0 && width == fw && sstride == fw) {     // opaque and frame-wide: just 1 memcpy
         memcpy(d + (size_t)(y + sy0) * fw, s + (size_t)sy0 * sstride, (size_t)(sy1 - sy0) * fw * 2);
         return;
       }
       for (int sy = sy0; sy < sy1; ++sy) {
         const RowSpan& rs = rows[sy];
-        if (rs.x1 < rs.x0) continue;                              // linha toda transparente
+        if (rs.x1 < rs.x0) continue;                              // fully transparent row
         const int a = rs.x0 > sx0 ? rs.x0 : sx0;
         const int b = (rs.x1 + 1) < sx1 ? (rs.x1 + 1) : sx1;
         if (b <= a) continue;
@@ -1145,9 +1165,9 @@ struct Sprite {
 
     spr.pushRotateZoom(&frame, rotation, 1.0f, 1.0f, 0x0000);
 
-    // Com rotação a sprite pode ocupar mais área que width x height original.
-    // Marca com margem de segurança usando a diagonal como lado do quadrado
-    // que envolve qualquer ângulo de rotação.
+    // With rotation the sprite may take up more area than the original width x height.
+    // Marks with a safety margin, using the diagonal as the side of the square
+    // that encloses any rotation angle.
     int diag = (int)ceilf(sqrtf((float)(width * width + height * height)));
     int cx = x + width / 2;
     int cy = y + height / 2;
@@ -1167,34 +1187,34 @@ typedef struct {
 //  return 0;
 //}
 
-// ===== TROCA DE PROGRAMA (OS_StartProgram e tecla HOME) =====
-// Qualquer task pede a troca com requestProgramSwitch(); a task Lua desenrola o programa atual (erro "program switch"
-// em qualquer API chamada / em toda instrução), destrói a VM e sobe o próximo caminho numa VM nova.
+// ===== PROGRAM SWITCH (OS_StartProgram and HOME key) =====
+// Any task requests the switch with requestProgramSwitch(); the Lua task unwinds the current program ("program switch" error
+// on any API call / on every instruction), destroys the VM and starts the next path in a new VM.
 #define LUA_PROGRAM_PATH_MAX 160
 static char gNextProgramPath[LUA_PROGRAM_PATH_MAX];
 static volatile bool gNextProgramReq = false;
 static volatile bool gCurrentIsHome = false;     // sys.lua is running (script has not finished yet)
 static portMUX_TYPE gProgMux = portMUX_INITIALIZER_UNLOCKED;
 
-// Enquanto houver troca pendente, TODA instrução Lua levanta erro: assim nem um pcall() do programa
-// consegue "engolir" o pedido de encerramento — a pilha desenrola até o luaL_dostring da task.
+// While a switch is pending, EVERY Lua instruction raises an error: this way not even a pcall() in the program
+// can "swallow" the shutdown request — the stack unwinds up to the task's luaL_dostring.
 static void luaStartProgramHook(lua_State* L, lua_Debug* ar) {
   (void)ar;
   if (gNextProgramReq) luaL_error(L, "program switch");
 }
 
-// SÓ a task Lua chama (o hook é instalado na própria thread da VM, nunca de outro núcleo)
+// ONLY the Lua task calls this (the hook is installed on the VM's own thread, never from another core)
 static int luaAbortForSwitch(lua_State* L) {
   lua_sethook(L, luaStartProgramHook, LUA_MASKCOUNT, 1);
   return luaL_error(L, "program switch");
 }
 
-// Ponto de aborto cooperativo: chamado no começo das APIs que todo programa usa (tela, teclado, sleep, 3D)
+// Cooperative abort point: called at the start of the APIs every program uses (screen, keyboard, sleep, 3D)
 static inline void luaSwitchCheck(lua_State* L) {
   if (gNextProgramReq) luaAbortForSwitch(L);
 }
 
-// Qualquer task pode chamar
+// Any task may call
 static void requestProgramSwitch(const char* path) {
   portENTER_CRITICAL(&gProgMux);
   strlcpy(gNextProgramPath, path, sizeof(gNextProgramPath));
@@ -1210,28 +1230,28 @@ int l_endProgram(lua_State* L) {
 
 int l_clearScreen(lua_State* L) {
   luaSwitchCheck(L);
-  // Preguicoso: so anota as regioes que precisam voltar pra preto (as do buffer ha 2 quadros + as ja desenhadas neste
-  // ciclo). O memset roda no 1o desenho que nao as cobre por inteiro, ou no Display_UpdateScreen.
+  // Lazy: only records the regions that must go back to black (those of the buffer from 2 frames ago + those already drawn in this
+  // cycle). The memset runs on the 1st draw that doesn't fully cover them, or in Display_UpdateScreen.
   DirtyList& old = bufDirty[gDrawIdx];
   for (int i = 0; i < old.n; i++) dlAdd(gPendClear, old.r[i]);
   for (int i = 0; i < frameDirtyAccum.n; i++) dlAdd(gPendClear, frameDirtyAccum.r[i]);
 
   old.n = 0;
-  frameDirtyAccum.n = 0;  // comeca a acumular o que for desenhado neste novo frame
+  frameDirtyAccum.n = 0;  // starts accumulating whatever is drawn in this new frame
 
-  gCmdN = 0;              // comeca a lista de comandos do novo quadro
+  gCmdN = 0;              // starts the new frame's command list
   gCmdOverflow = false;
   gClearedSinceUpdate = true;
   return 0;
 }
 
-// ===== LIMITE DE FRAMERATE (OS_SetMaxFramerate) =====
-// 0 = ilimitado (padrão a cada VM Lua nova). Quando > 0, Display_UpdateScreen espera o tempo que faltar
-// pra completar o intervalo mínimo entre dois quadros.
-static volatile uint32_t gFrameIntervalUs = 0;   // 0 = sem limite
+// ===== FRAMERATE LIMIT (OS_SetMaxFramerate) =====
+// 0 = unlimited (default on each new Lua VM). When > 0, Display_UpdateScreen waits the remaining time
+// to complete the minimum interval between two frames.
+static volatile uint32_t gFrameIntervalUs = 0;   // 0 = no limit
 static uint32_t gLastFrameStartUs = 0;
 
-// OS_SetMaxFramerate(frames) - limita os quadros por segundo (frames <= 0 remove o limite)
+// OS_SetMaxFramerate(frames) - limits frames per second (frames <= 0 removes the limit)
 int l_OS_SetMaxFramerate(lua_State* L) {
   lua_Integer fps = luaL_checkinteger(L, 1);
   if (fps <= 0) {
@@ -1241,12 +1261,12 @@ int l_OS_SetMaxFramerate(lua_State* L) {
     uint32_t iv = (uint32_t)(1000000LL / fps);
     if (iv == 0) iv = 1;
     gFrameIntervalUs = iv;
-    gLastFrameStartUs = micros() - iv;   // o próximo quadro não espera: só os seguintes são espaçados
+    gLastFrameStartUs = micros() - iv;   // the next frame doesn't wait: only the following ones are spaced out
   }
   return 0;
 }
 
-// Espera (em fatias curtas, pra HOME / OS_StartProgram não ficarem presos) até completar o intervalo do quadro
+// Waits (in short slices, so HOME / OS_StartProgram don't get stuck) until the frame interval is complete
 static void frameLimitWait(lua_State* L) {
   const uint32_t iv = gFrameIntervalUs;
   if (iv == 0) return;
@@ -1267,15 +1287,15 @@ static void frameLimitWait(lua_State* L) {
 }
 
 int l_updateScreen(lua_State* L){
-  luaSwitchCheck(L);      // HOME / OS_StartProgram pendente: nem envia mais um quadro do programa que está saindo
-  frameLimitWait(L);      // OS_SetMaxFramerate: segura o quadro até completar o intervalo mínimo (no-op se ilimitado)
-  flushClear();           // o buffer precisa estar preto fora do que foi desenhado antes de ir pro painel
+  luaSwitchCheck(L);      // HOME / OS_StartProgram pending: don't even send one more frame of the exiting program
+  frameLimitWait(L);      // OS_SetMaxFramerate: holds the frame until the minimum interval is complete (no-op if unlimited)
+  flushClear();           // the buffer must be black outside what was drawn before going to the panel
 
   DirtyList push;
   const bool diffMode = frameEverPushed && gClearedSinceUpdate && !gCmdOverflow && gCmdPrevValid;
 
   if (diffMode) {
-    // So o que mudou: pra cada comando diferente do quadro anterior (mesmo indice), o retangulo antigo + o novo.
+    // Only what changed: for each command that differs from the previous frame (same index), the old rectangle + the new one.
     const int n = gCmdN > gCmdPrevN ? gCmdN : gCmdPrevN;
     for (int i = 0; i < n; i++) {
       const bool hc = i < gCmdN, hp = i < gCmdPrevN;
@@ -1286,19 +1306,19 @@ int l_updateScreen(lua_State* L){
       if (hc && gCmdCur[i].r.w > 0)  dlAdd(push, gCmdCur[i].r);
     }
   } else {
-    // Regra antiga: o painel mostra o quadro anterior (fora dele e preto), entao envia a uniao dos dois.
+    // Old rule: the panel shows the previous frame (black outside it), so send the union of both.
     push = frameDirtyPrev;
     for (int i = 0; i < frameDirtyAccum.n; i++) dlAdd(push, frameDirtyAccum.r[i]);
 
     if (!frameEverPushed) {
-      // Primeiro update depois do boot: manda a tela inteira uma vez pra sincronizar o display.
+      // First update after boot: sends the whole screen once to sync the display.
       push.n = 1;
       push.r[0].x = 0; push.r[0].y = 0;
       push.r[0].w = (int16_t)tft.width(); push.r[0].h = (int16_t)tft.height();
     }
   }
 
-  // Depois deste envio, painel == render dos comandos deste quadro (se houve clear e a lista nao estourou)
+  // After this send, panel == render of this frame's commands (if there was a clear and the list didn't overflow)
   gCmdPrevValid = gClearedSinceUpdate && !gCmdOverflow;
   { CmdRec* t = gCmdCur; gCmdCur = gCmdPrev; gCmdPrev = t; }
   gCmdPrevN = gCmdN;
@@ -1306,11 +1326,11 @@ int l_updateScreen(lua_State* L){
   gCmdOverflow = false;
   gClearedSinceUpdate = false;
 
-  bufDirty[gDrawIdx] = frameDirtyAccum;   // o que ficou desenhado NESTE buffer (o proximo clear dele apaga isso)
+  bufDirty[gDrawIdx] = frameDirtyAccum;   // what remains drawn in THIS buffer (its next clear erases it)
   frameDirtyPrev = frameDirtyAccum;
   frameDirtyAccum.n = 0;
 
-  // Com camada 3D (ou logo depois de um quadro que teve): o fundo muda em todo pixel => tela inteira
+  // With a 3D layer (or right after a frame that had one): the background changes at every pixel => full screen
   const bool layerNow = (gLayerSrcIdx >= 0);
   if (layerNow || gLayerPrevShown) {
     push.n = 1;
@@ -1321,19 +1341,19 @@ int l_updateScreen(lua_State* L){
 
   if (push.n > 0) {
     frameEverPushed = true;
-    displaySubmit(push);          // modo async: troca o buffer de desenho
+    displaySubmit(push);          // async mode: swaps the draw buffer
   } else {
-    vTaskDelay(1);                // quadro identico: nada vai pro SPI, cede a CPU em vez de girar
+    vTaskDelay(1);                // identical frame: nothing goes to SPI, yields the CPU instead of spinning
   }
 
-  // Frame completo e tela em sincronia: momento seguro pro kernel pausar a task Lua
+  // Frame complete and screen in sync: safe moment for the kernel to pause the Lua task
   kernelLuaCheckpoint();
   return 0;
 }
 
 // ===== SHAPES: Display_DrawRect / Display_DrawElipse / Display_DrawArc =====
-// Rasterizadas em scanlines direto no 'frame' (sem anti-alias) e reportadas ao
-// dirty-rect tracker. Cores são tabelas Lua {r, g, b} (0-255).
+// Rasterized as scanlines directly into 'frame' (no anti-aliasing) and reported to the
+// dirty-rect tracker. Colors are Lua tables {r, g, b} (0-255).
 
 static inline int shpMin(int a, int b) { return a < b ? a : b; }
 static inline int shpMax(int a, int b) { return a > b ? a : b; }
@@ -1343,14 +1363,14 @@ static inline int shapeArgInt(lua_State* L, int idx) {
   return (int)lroundf((float)luaL_checknumber(L, idx));
 }
 
-// true se existe uma tabela de opções nessa posição (nil/ausente = sem opções)
+// true if there is an options table at this position (nil/missing = no options)
 static bool shapeHasOpts(lua_State* L, int idx) {
   if (lua_isnoneornil(L, idx)) return false;
   luaL_checktype(L, idx, LUA_TTABLE);
   return true;
 }
 
-// Lê opts[field] = {r, g, b}. 'idx' precisa ser um índice absoluto (positivo).
+// Reads opts[field] = {r, g, b}. 'idx' must be an absolute (positive) index.
 static bool shapeReadColor(lua_State* L, int idx, const char* field, uint16_t& out) {
   lua_getfield(L, idx, field);
   if (!lua_istable(L, -1)) {
@@ -1389,8 +1409,8 @@ static inline uint32_t hmixStyle(uint32_t h, const ShapeStyle& st) {
   return h;
 }
 
-// defaultFill: true = sem nenhuma cor nas opções, preenche de branco;
-//              false = sem nenhuma cor nas opções, usa uma borda branca de 1 px
+// defaultFill: true = with no color in the options, fills with white;
+//              false = with no color in the options, uses a 1 px white border
 static void shapeReadStyle(lua_State* L, int idx, bool hasOpts, int maxBorder, bool defaultFill, ShapeStyle& st) {
   st = ShapeStyle();
   if (hasOpts) {
@@ -1401,7 +1421,7 @@ static void shapeReadStyle(lua_State* L, int idx, bool hasOpts, int maxBorder, b
       if (st.bw == 0) st.hasBorder = false;
     }
   }
-  // Sem nenhuma opção de cor: padrão branco
+  // No color option at all: default white
   if (!st.hasFill && !st.hasBorder) {
     if (defaultFill) {
       st.hasFill = true;
@@ -1414,8 +1434,8 @@ static void shapeReadStyle(lua_State* L, int idx, bool hasOpts, int maxBorder, b
   }
 }
 
-// Preenchimento direto no buffer 16 bpp (bytes trocados = formato do painel), sem passar pelo pipeline genérico do
-// LovyanGFX (conversão de cor + recorte + startWrite/endWrite a CADA scanline). Escreve 2 pixels por vez.
+// Direct fill into the 16 bpp buffer (swapped bytes = panel format), without going through LovyanGFX's
+// generic pipeline (color conversion + clipping + startWrite/endWrite on EVERY scanline). Writes 2 pixels at a time.
 static inline void rawFillSpan(uint16_t* p, int n, uint16_t raw) {
   if (n <= 0) return;
   if ((uintptr_t)p & 2) { *p++ = raw; --n; }
@@ -1435,7 +1455,7 @@ static void shapeFillRectRaw(int x, int y, int w, int h, uint16_t color) {
   if (y + h > fh) h = fh - y;
   if (w <= 0 || h <= 0) return;
   const uint16_t raw = __builtin_bswap16(color);
-  if (w == fw) { rawFillSpan(b + (size_t)y * fw, w * h, raw); return; }   // largura total: linhas contíguas
+  if (w == fw) { rawFillSpan(b + (size_t)y * fw, w * h, raw); return; }   // full width: contiguous rows
   for (int j = 0; j < h; ++j) rawFillSpan(b + (size_t)(y + j) * fw + x, w, raw);
 }
 
@@ -1451,8 +1471,8 @@ static inline void shapeHLine(int x1, int x2, int y, uint16_t color) {
   rawFillSpan(b + (size_t)y * fw + x1, x2 - x1 + 1, __builtin_bswap16(color));
 }
 
-// ----- Retângulo (raios por canto: 0=TL, 1=TR, 2=BR, 3=BL) -----
-// Intervalo [l, r] (coords locais) ocupado pela linha j de um retângulo w x h com cantos arredondados
+// ----- Rectangle (per-corner radii: 0=TL, 1=TR, 2=BR, 3=BL) -----
+// Interval [l, r] (local coords) covered by row j of a w x h rectangle with rounded corners
 static void shapeRectRowSpan(int w, int h, const int rad[4], int j, int& l, int& r) {
   l = 0;
   r = w - 1;
@@ -1463,10 +1483,10 @@ static void shapeRectRowSpan(int w, int h, const int rad[4], int j, int& l, int&
     if (rd <= 0) continue;
 
     float dy;
-    if (k == 0 || k == 1) {            // cantos de cima
+    if (k == 0 || k == 1) {            // top corners
       if (j >= rd) continue;
       dy = rd - jc;
-    } else {                           // cantos de baixo
+    } else {                           // bottom corners
       if (j < h - rd) continue;
       dy = jc - (h - rd);
     }
@@ -1493,7 +1513,7 @@ static void shapeDrawRoundedRect(int x, int y, int w, int h, int rad[4], const S
   const int imaxR = shpMax(0, shpMin(iw, ih) / 2);
   for (int k = 0; k < 4; k++) irad[k] = shpClamp(rad[k] - bw, 0, imaxR);
 
-  // Sem cantos arredondados (o caso comum de UI): fillRect do LovyanGFX no lugar de 1 drawFastHLine por linha
+  // No rounded corners (the common UI case): LovyanGFX fillRect instead of 1 drawFastHLine per row
   if (rad[0] == 0 && rad[1] == 0 && rad[2] == 0 && rad[3] == 0 && (bw == 0 || st.hasFill)) {
     if (bw == 0) {
       shapeFillRectRaw(x, y, w, h, st.fill);
@@ -1596,14 +1616,14 @@ static void shapeDrawEllipse(int cx, int cy, int rx, int ry, const ShapeStyle& s
   }
 }
 
-// ----- Arco -----
-// Ângulos em graus, sentido horário, 0° = 12 horas (topo), 90° = 3 horas...
-// Anel entre rin e R (rin = 0 vira "fatia de pizza"). Centro no canto do pixel (cx, cy).
+// ----- Arc -----
+// Angles in degrees, clockwise, 0° = 12 o'clock (top), 90° = 3 o'clock...
+// Ring between rin and R (rin = 0 becomes a "pie slice"). Center at the pixel corner (cx, cy).
 static void shapeDrawArc(int cx, int cy, int R, int rin, float startDeg, float sweepDeg, bool full, uint16_t color) {
   const float a0 = startDeg * SHAPE_DEG2RAD;
   const float a1 = (startDeg + sweepDeg) * SHAPE_DEG2RAD;
-  const float sx = sinf(a0), sy = -cosf(a0);   // direção inicial (y da tela cresce pra baixo)
-  const float ex = sinf(a1), ey = -cosf(a1);   // direção final
+  const float sx = sinf(a0), sy = -cosf(a0);   // start direction (screen y grows downward)
+  const float ex = sinf(a1), ey = -cosf(a1);   // end direction
   const bool small = (sweepDeg <= 180.0f);
 
   const float R2 = (float)R * R;
@@ -1624,15 +1644,15 @@ static void shapeDrawArc(int cx, int cy, int R, int rin, float startDeg, float s
     const int xe = shpMin((int)floorf(cx - 0.5f + half), fw - 1);
     if (xe < xs) continue;
 
-    // Varre [xa, xb], desenhando só os trechos que estão dentro do ângulo
+    // Scans [xa, xb], drawing only the spans that fall within the angle
     auto scan = [&](int xa, int xb) {
       int run = -1;
       for (int x = xa; x <= xb; x++) {
         const float px = x + 0.5f - cx;
         bool in = true;
         if (!full) {
-          const float cs = sx * py - sy * px;   // produto vetorial (início, ponto)
-          const float ce = px * ey - py * ex;   // produto vetorial (ponto, fim)
+          const float cs = sx * py - sy * px;   // cross product (start, point)
+          const float ce = px * ey - py * ex;   // cross product (point, end)
           in = small ? (cs >= 0.0f && ce >= 0.0f) : !(cs < 0.0f && ce < 0.0f);
         }
         if (in) {
@@ -1646,7 +1666,7 @@ static void shapeDrawArc(int cx, int cy, int R, int rin, float startDeg, float s
     };
 
     if (rin > 0 && py * py < rin2) {
-      // Pula o buraco do meio do anel
+      // Skips the hole in the middle of the ring
       const float hh = sqrtf(rin2 - py * py);
       const int hs = (int)floorf(cx - 0.5f - hh) + 1;
       const int he = (int)ceilf(cx - 0.5f + hh) - 1;
@@ -1659,9 +1679,9 @@ static void shapeDrawArc(int cx, int cy, int R, int rin, float startDeg, float s
 }
 
 // Display_DrawRect(x, y, w, h [, opts])
-// opts: fill={r,g,b}, border={r,g,b}, borderWidth=n (padrão 1),
-//       radius=n (todos os cantos), radiusTL / radiusTR / radiusBR / radiusBL (por canto)
-// Sem fill e sem border: preenche de branco. Raio grande (>= min(w,h)/2) vira "pílula".
+// opts: fill={r,g,b}, border={r,g,b}, borderWidth=n (default 1),
+//       radius=n (all corners), radiusTL / radiusTR / radiusBR / radiusBL (per corner)
+// No fill and no border: fills with white. A large radius (>= min(w,h)/2) makes a "pill".
 int l_drawRect(lua_State* L) {
   const int x = shapeArgInt(L, 1);
   const int y = shapeArgInt(L, 2);
@@ -1694,9 +1714,9 @@ int l_drawRect(lua_State* L) {
   return 0;
 }
 
-// Display_DrawElipse(cx, cy, rx, ry [, opts])   (cx, cy = centro)
-// opts: fill={r,g,b}, border={r,g,b}, borderWidth=n (padrão 1)
-// rx == ry desenha um círculo.
+// Display_DrawElipse(cx, cy, rx, ry [, opts])   (cx, cy = center)
+// opts: fill={r,g,b}, border={r,g,b}, borderWidth=n (default 1)
+// rx == ry draws a circle.
 int l_drawElipse(lua_State* L) {
   const int cx = shapeArgInt(L, 1);
   const int cy = shapeArgInt(L, 2);
@@ -1720,11 +1740,11 @@ int l_drawElipse(lua_State* L) {
 }
 
 // Display_DrawArc(cx, cy, radius, startAngle, endAngle [, opts])
-// Ângulos em graus, sempre no sentido horário de startAngle até endAngle; 0° = topo.
-// |end - start| >= 360 desenha o anel completo.
-// opts: color={r,g,b} (padrão branco), thickness=n (padrão 1, para dentro a partir de radius),
-//       pie=true (fatia preenchida até o centro), roundCaps=true (pontas arredondadas),
-//       track={r,g,b} (anel completo desenhado atrás, estilo barra de progresso)
+// Angles in degrees, always clockwise from startAngle to endAngle; 0° = top.
+// |end - start| >= 360 draws the full ring.
+// opts: color={r,g,b} (default white), thickness=n (default 1, inward from radius),
+//       pie=true (slice filled to the center), roundCaps=true (rounded ends),
+//       track={r,g,b} (full ring drawn behind, progress bar style)
 int l_drawArc(lua_State* L) {
   const int cx = shapeArgInt(L, 1);
   const int cy = shapeArgInt(L, 2);
@@ -1785,10 +1805,10 @@ int l_drawArc(lua_State* L) {
   return 0;
 }
 
-// ----- Linhas e polígonos -----
-// Coordenadas de linhas e vértices são coordenadas de pixel (o centro do pixel é usado).
+// ----- Lines and polygons -----
+// Line and vertex coordinates are pixel coordinates (the pixel center is used).
 
-// Disco preenchido com centro/raio em float (usado em pontas e juntas arredondadas)
+// Filled disc with float center/radius (used for rounded caps and joins)
 static void shapeFillDisc(float cx, float cy, float r, uint16_t color) {
   const int fw = (int)frame.width();
   const int fh = (int)frame.height();
@@ -1807,7 +1827,7 @@ static void shapeFillDisc(float cx, float cy, float r, uint16_t color) {
   }
 }
 
-// Preenche um polígono qualquer (côncavo também, regra par-ímpar) com vértices em float
+// Fills any polygon (concave too, even-odd rule) with float vertices
 static void shapeFillPolyF(const float* px, const float* py, int n, uint16_t color) {
   if (n < 3 || n > SHAPE_POLY_MAX) return;
 
@@ -1839,7 +1859,7 @@ static void shapeFillPolyF(const float* px, const float* py, int n, uint16_t col
       }
     }
 
-    // ordena (poucos elementos: inserção)
+    // sorts (few elements: insertion)
     for (int a = 1; a < cnt; a++) {
       float v = xs[a];
       int b = a - 1;
@@ -1855,8 +1875,8 @@ static void shapeFillPolyF(const float* px, const float* py, int n, uint16_t col
   }
 }
 
-// Retângulo girado que representa um segmento grosso (h = meia espessura).
-// ext0/ext1 estendem as pontas ao longo da direção do segmento.
+// Rotated rectangle representing a thick segment (h = half thickness).
+// ext0/ext1 extend the ends along the segment direction.
 static void shapeStrokeQuad(float x0, float y0, float x1, float y1, float h, float ext0, float ext1, uint16_t color) {
   const float dx = x1 - x0, dy = y1 - y0;
   const float len = sqrtf(dx * dx + dy * dy);
@@ -1874,7 +1894,7 @@ static void shapeStrokeQuad(float x0, float y0, float x1, float y1, float h, flo
   shapeFillPolyF(qx, qy, 4, color);
 }
 
-// Segmento com espessura e pontas opcionalmente arredondadas
+// Segment with thickness and optionally rounded ends
 static void shapeStrokeSegment(float x0, float y0, float x1, float y1, int thick, bool roundCaps, bool extend, uint16_t color) {
   const bool rounded = roundCaps && thick >= 3;
   const float h = thick * 0.5f;
@@ -1885,7 +1905,7 @@ static void shapeStrokeSegment(float x0, float y0, float x1, float y1, int thick
   }
 
   const float dx = x1 - x0, dy = y1 - y0;
-  if (dx * dx + dy * dy < 1e-6f) {   // ponto
+  if (dx * dx + dy * dy < 1e-6f) {   // point
     shapeFillDisc(x0, y0, h, color);
     return;
   }
@@ -1899,7 +1919,7 @@ static void shapeStrokeSegment(float x0, float y0, float x1, float y1, int thick
   }
 }
 
-// Junta entre dois segmentos grossos que se encontram no vértice (vx, vy)
+// Join between two thick segments meeting at vertex (vx, vy)
 static void shapeStrokeJoin(float ax, float ay, float vx, float vy, float bx, float by, float h, int join, uint16_t color) {
   float d1x = vx - ax, d1y = vy - ay;
   float d2x = bx - vx, d2y = by - vy;
@@ -1919,7 +1939,7 @@ static void shapeStrokeJoin(float ax, float ay, float vx, float vy, float bx, fl
     return;
   }
 
-  // Lado de fora da curva
+  // Outer side of the curve
   const float side = (cross > 0.0f) ? -1.0f : 1.0f;
   const float o1x = -d1y * side * h, o1y = d1x * side * h;
   const float o2x = -d2y * side * h, o2y = d2x * side * h;
@@ -1929,7 +1949,7 @@ static void shapeStrokeJoin(float ax, float ay, float vx, float vy, float bx, fl
   qx[m] = vx;       qy[m] = vy;       m++;
   qx[m] = vx + o1x; qy[m] = vy + o1y; m++;
 
-  // Ponta da quina (limitada: em ângulos muito fechados vira bevel)
+  // Corner tip (limited: at very sharp angles it becomes a bevel)
   if (join == SHAPE_JOIN_MITER && (1.0f + dot) >= 0.2222f) {
     const float k = 1.0f / (1.0f + dot);
     qx[m] = vx + (o1x + o2x) * k;
@@ -1990,7 +2010,7 @@ static void shapeDrawPolygon(const int* xs, const int* ys, int n, bool closed, c
   }
 }
 
-// Lê pontos de uma tabela Lua: {{x,y}, {x,y}, ...} ou {x1,y1, x2,y2, ...}
+// Reads points from a Lua table: {{x,y}, {x,y}, ...} or {x1,y1, x2,y2, ...}
 static int shapeReadPoints(lua_State* L, int idx, int* xs, int* ys, int maxN) {
   luaL_checktype(L, idx, LUA_TTABLE);
   const int len = (int)luaL_len(L, idx);
@@ -2040,17 +2060,17 @@ static int shapeReadJoin(lua_State* L, int idx) {
 }
 
 // Display_DrawPoligon(points [, opts])
-// points: {{x,y}, {x,y}, ...} ou {x1,y1, x2,y2, ...}  (até SHAPE_POLY_MAX = 64 vértices)
-// opts: fill={r,g,b}, border={r,g,b}, borderWidth=n (padrão 1, centrada na aresta),
-//       join="miter"|"bevel"|"round" (quinas da borda grossa, padrão "miter"),
-//       closed=false (linha poligonal aberta), roundCaps=true (pontas redondas se aberta)
-// Sem fill e sem border: polígono fechado é preenchido de branco; aberto vira linha branca.
+// points: {{x,y}, {x,y}, ...} or {x1,y1, x2,y2, ...}  (up to SHAPE_POLY_MAX = 64 vertices)
+// opts: fill={r,g,b}, border={r,g,b}, borderWidth=n (default 1, centered on the edge),
+//       join="miter"|"bevel"|"round" (thick border corners, default "miter"),
+//       closed=false (open polyline), roundCaps=true (round ends if open)
+// No fill and no border: a closed polygon is filled white; an open one becomes a white line.
 int l_drawPoligon(lua_State* L) {
   int xs[SHAPE_POLY_MAX], ys[SHAPE_POLY_MAX];
   int n = shapeReadPoints(L, 1, xs, ys, SHAPE_POLY_MAX);
   const bool hasOpts = shapeHasOpts(L, 2);
 
-  // Remove vértices repetidos em sequência
+  // Removes consecutive repeated vertices
   int m = 0;
   for (int i = 0; i < n; i++) {
     if (m == 0 || xs[i] != xs[m - 1] || ys[i] != ys[m - 1]) {
@@ -2092,15 +2112,15 @@ int l_drawPoligon(lua_State* L) {
     minY = shpMin(minY, ys[i]);
     maxY = shpMax(maxY, ys[i]);
   }
-  const int pad = st.hasBorder ? (st.bw * 2 + 2) : 1;   // folga pra espessura e pontas das quinas
+  const int pad = st.hasBorder ? (st.bw * 2 + 2) : 1;   // slack for thickness and corner tips
   cmdRecord(hh, minX - pad, minY - pad, (maxX - minX + 1) + 2 * pad, (maxY - minY + 1) + 2 * pad);
   return 0;
 }
 
 // Display_DrawLine(x1, y1, x2, y2 [, opts])
-// opts: color={r,g,b} (padrão branco), thickness=n (padrão 1), roundCaps=true (pontas redondas),
-//       dash=n (comprimento do traço, liga o tracejado), gap=n (espaço entre traços, padrão = dash)
-// Dica: dash=1 + gap grande + roundCaps + thickness>=3 faz uma linha pontilhada.
+// opts: color={r,g,b} (default white), thickness=n (default 1), roundCaps=true (round ends),
+//       dash=n (dash length, enables dashing), gap=n (space between dashes, default = dash)
+// Tip: dash=1 + large gap + roundCaps + thickness>=3 makes a dotted line.
 int l_drawLine(lua_State* L) {
   const int x1 = shapeArgInt(L, 1);
   const int y1 = shapeArgInt(L, 2);
@@ -2143,7 +2163,7 @@ int l_drawLine(lua_State* L) {
     } else {
       const float ux = dx / len, uy = dy / len;
       const float period = (float)(dash + gap);
-      // Com 1 px de espessura o drawLine inclui as duas pontas, então o traço é 1 px mais curto
+      // At 1 px thickness drawLine includes both ends, so the dash is 1 px shorter
       const float dashLen = (thick <= 1) ? (float)(dash - 1) : (float)dash;
 
       for (float pos = 0.0f; pos < len; pos += period) {
@@ -2168,7 +2188,7 @@ static Sprite* checkSprite(lua_State* L, int index) {
 
 int l_sprite_free(lua_State* L) {
   Sprite* spr = checkSprite(L, 1);
-  spr->freeAll();   // libera sprite interno + tabela de linhas
+  spr->freeAll();   // frees internal sprite + row table
   return 0;
 }
 
@@ -2207,14 +2227,14 @@ int l_sprite_gc(lua_State* L) {
 
 void registerSprite(lua_State* L) {
 
-  // cria metatable do userdata
+  // creates the userdata metatable
   luaL_newmetatable(L, LUA_SPRITE_DEFINITION);
 
   // __gc
   lua_pushcfunction(L, l_sprite_gc);
   lua_setfield(L, -2, "__gc");
 
-  // métodos
+  // methods
   lua_newtable(L);
 
   lua_pushcfunction(L, l_sprite_draw);
@@ -2230,7 +2250,7 @@ void registerSprite(lua_State* L) {
   // ===== Tabela global Sprite =====
   lua_newtable(L);
 
-  // metatable da tabela para suportar __call
+  // table metatable to support __call
   lua_newtable(L);
   lua_pushcfunction(L, l_sprite_constructor);
   lua_setfield(L, -2, "__call");
@@ -2284,18 +2304,18 @@ int l_getUserPassword(lua_State* L){
 
 // MOUSE SUPPORT
 // ===== MOUSE BLUETOOTH (BLE HID) =====
-#define BLE_MOUSE_DEBUG 0              // 1 = imprime no Serial os bytes que o mouse manda
-#define BLE_FORCE_BOOT_PROTOCOL 0      // 1 = pede o formato simples "boot" (alguns mouses não aceitam)
-#define BLE_MOUSE_NAME ""              // opcional: parte do nome do mouse pra forçar a escolha
+#define BLE_MOUSE_DEBUG 0              // 1 = prints on Serial the bytes the mouse sends
+#define BLE_FORCE_BOOT_PROTOCOL 0      // 1 = requests the simple "boot" format (some mice don't accept it)
+#define BLE_MOUSE_NAME ""              // optional: part of the mouse name to force the choice
 
 portMUX_TYPE mouseMux = portMUX_INITIALIZER_UNLOCKED;
 
-int  mouseX = 240;                 // começa no centro (480x320)
+int  mouseX = 240;                 // starts at the center (480x320)
 int  mouseY = 160;
-bool mouseBtn1 = false;            // esquerdo
-bool mouseBtn2 = false;            // direito
-int  mouseScroll = 0;              // acumulado desde a última leitura
-int  mouseDX = 0;                  // movimento bruto acumulado desde a última leitura (sem limite de tela)
+bool mouseBtn1 = false;            // left
+bool mouseBtn2 = false;            // right
+int  mouseScroll = 0;              // accumulated since the last read
+int  mouseDX = 0;                  // raw movement accumulated since the last read (no screen limit)
 int  mouseDY = 0;
 volatile bool mouseConnected = false;
 
@@ -2304,12 +2324,12 @@ static NimBLEAddress bleTargetAddr;
 static volatile bool bleFound = false;
 static volatile bool bleDisconnected = false;
 
-volatile bool bluetoothEnabled = false;   // estado inicial do Bluetooth (true = igual ao comportamento anterior)
+volatile bool bluetoothEnabled = false;   // initial Bluetooth state (true = same as previous behavior)
 static bool bleStackUp = false;
 static std::string bleTargetName;
-static char bleConnectedName[48] = "";   // nome do dispositivo conectado (cópia segura pro Lua)
+static char bleConnectedName[48] = "";   // name of the connected device (safe copy for Lua)
 
-// Blacklist: dispositivos recusados com "N". Só é esvaziada quando o Bluetooth é desligado/ligado.
+// Blacklist: devices refused with "N". Only cleared when Bluetooth is turned off/on.
 static std::vector<std::string> bleBlacklist;
 static SemaphoreHandle_t bleBlacklistMutex = nullptr;
 
@@ -2338,7 +2358,7 @@ static void bleBlacklistClear() {
   }
 }
 
-// Chega um relatório do mouse
+// A mouse report arrives
 static void bleMouseNotify(NimBLERemoteCharacteristic* chr, uint8_t* d, size_t len, bool isNotify) {
 #if BLE_MOUSE_DEBUG
   Serial.printf("[BLE] report (%s) len %d:", chr->getUUID().toString().c_str(), (int)len);
@@ -2349,19 +2369,19 @@ static void bleMouseNotify(NimBLERemoteCharacteristic* chr, uint8_t* d, size_t l
   int btn = 0, dx = 0, dy = 0, wh = 0;
 
   if (len == 3 || len == 4) {
-    // Boot protocol: [botões][dx][dy][wheel]
+    // Boot protocol: [buttons][dx][dy][wheel]
     btn = d[0];
     dx = (int8_t)d[1];
     dy = (int8_t)d[2];
     if (len == 4) wh = (int8_t)d[3];
   } else if (len == 6 || len == 7) {
-    // Formato comum com 16 bits: [botões][x lo][x hi][y lo][y hi][wheel]...
+    // Common 16-bit format: [buttons][x lo][x hi][y lo][y hi][wheel]...
     btn = d[0];
     dx = (int16_t)(d[1] | (d[2] << 8));
     dy = (int16_t)(d[3] | (d[4] << 8));
     wh = (int8_t)d[5];
   } else {
-    return;   // formato desconhecido: só o log acima
+    return;   // unknown format: only the log above
   }
 
   portENTER_CRITICAL(&mouseMux);
@@ -2370,7 +2390,7 @@ static void bleMouseNotify(NimBLERemoteCharacteristic* chr, uint8_t* d, size_t l
   mouseBtn2 = (btn & 0x02) != 0;
 
   mouseX += dx;
-  mouseY += dy;   // y positivo = pra baixo, igual à tela
+  mouseY += dy;   // positive y = down, same as the screen
 
   if (mouseX < 0) mouseX = 0;
   if (mouseY < 0) mouseY = 0;
@@ -2393,7 +2413,7 @@ static MouseClientCb bleClientCb;
 
 class MouseScanCb : public NimBLEScanCallbacks {
   void onResult(const NimBLEAdvertisedDevice* dev) override {
-    // Já tem mouse conectado (ou BT desligado): não procura nem atualiza mais nada
+    // Mouse already connected (or BT off): stop searching and updating
     if (bleFound || mouseConnected || !bluetoothEnabled) return;
 
     std::string name = dev->getName();
@@ -2404,12 +2424,12 @@ class MouseScanCb : public NimBLEScanCallbacks {
     if (strlen(BLE_MOUSE_NAME) > 0) {
       match = (name.find(BLE_MOUSE_NAME) != std::string::npos);
     } else {
-      // Mouse pela aparência, ou qualquer HID que não seja teclado
+      // Mouse by appearance, or any HID that isn't a keyboard
       match = (app == 0x03C2) || (app == 0x03C0) || (hasHid && app != 0x03C1);
     }
     if (!match) return;
 
-    // Recusado antes (N): ignora até desligar e ligar o Bluetooth
+    // Previously refused (N): ignore until Bluetooth is turned off and on
     std::string addr = dev->getAddress().toString();
     if (bleIsBlacklisted(addr)) return;
 
@@ -2436,7 +2456,7 @@ static bool bleConnectMouse() {
     return false;
   }
 
-  // Pareamento/criptografia (HID exige). O pareamento fica salvo na NVS.
+  // Pairing/encryption (HID requires it). The pairing is saved in NVS.
   if (!bleClient->secureConnection()) {
     Serial.println("[BLE] Secure connection failed");
     bleClient->disconnect();
@@ -2451,7 +2471,7 @@ static bool bleConnectMouse() {
   }
 
 #if BLE_FORCE_BOOT_PROTOCOL
-  // Pede o "boot protocol" (formato simples de 3-4 bytes)
+  // Requests the "boot protocol" (simple 3-4 byte format)
   NimBLERemoteCharacteristic* proto = hid->getCharacteristic(NimBLEUUID((uint16_t)0x2A4E));
   if (proto && proto->canWriteNoResponse()) {
     uint8_t boot = 0;
@@ -2459,7 +2479,7 @@ static bool bleConnectMouse() {
   }
 #endif
 
-  // Assina o relatório boot (0x2A33) e todos os relatórios normais (0x2A4D)
+  // Subscribes to the boot report (0x2A33) and all normal reports (0x2A4D)
   int subs = 0;
   for (auto chr : hid->getCharacteristics(true)) {
     NimBLEUUID u = chr->getUUID();
@@ -2489,14 +2509,14 @@ static bool bleConnectMouse() {
 
 static void bleStackStart() {
   NimBLEDevice::init("RazorOS");
-  NimBLEDevice::setSecurityAuth(true, false, true);               // bonding, sem MITM, Secure Connections
+  NimBLEDevice::setSecurityAuth(true, false, true);               // bonding, no MITM, Secure Connections
   NimBLEDevice::setSecurityIOCap(BLE_HS_IO_NO_INPUT_OUTPUT);      // "Just Works"
 
   NimBLEScan* scan = NimBLEDevice::getScan();
   scan->setScanCallbacks(&bleScanCb, false);
-  scan->setActiveScan(false);   // passivo: bem mais leve pro rádio compartilhado com o Wi-Fi
+  scan->setActiveScan(false);   // passive: much lighter on the radio shared with Wi-Fi
   scan->setInterval(160);
-  scan->setWindow(30);          // ~19% de ocupação (antes 99%: matava o scan Wi-Fi)
+  scan->setWindow(30);          // ~19% duty cycle (was 99%: it killed the Wi-Fi scan)
 
   bleClient = nullptr;
   bleDisconnected = false;
@@ -2517,14 +2537,14 @@ static void bleStackStop() {
   mouseScroll = 0;
   portEXIT_CRITICAL(&mouseMux);
 
-  NimBLEDevice::deinit(true);   // libera client/scan; o pareamento (bond) continua na NVS
+  NimBLEDevice::deinit(true);   // frees client/scan; the pairing (bond) stays in NVS
   bleClient = nullptr;
   bleFound = false;
   bleStackUp = false;
   Serial.println("[BLE] Bluetooth OFF");
 }
 
-// Task de fundo: liga/desliga a pilha BLE, procura mouse, pergunta pro usuário, conecta e reconecta se cair
+// Background task: turns the BLE stack on/off, searches for a mouse, asks the user, connects and reconnects if it drops
 static void bleMouseTask(void* arg) {
   for (;;) {
     // ----- Bluetooth desligado -----
@@ -2535,7 +2555,7 @@ static void bleMouseTask(void* arg) {
     }
     if (!bleStackUp) bleStackStart();
 
-    // ----- Mouse conectado: NÃO procura nem atualiza lista de dispositivos -----
+    // ----- Mouse connected: do NOT search or update the device list -----
     if (mouseConnected) {
       if (bleDisconnected || !bleClient || !bleClient->isConnected()) {
         mouseConnected = false;
@@ -2553,25 +2573,25 @@ static void bleMouseTask(void* arg) {
     // ----- Procurando -----
     NimBLEScan* scan = NimBLEDevice::getScan();
     bleFound = false;
-    scan->start(5000, false);                // 5 s, não bloqueia
+    scan->start(5000, false);                // 5 s, non-blocking
 
     uint32_t t0 = millis();
     while (!bleFound && bluetoothEnabled && (millis() - t0) < 6000) vTaskDelay(pdMS_TO_TICKS(50));
     scan->stop();
 
-    if (!bluetoothEnabled) continue;         // o topo do loop desliga a pilha
+    if (!bluetoothEnabled) continue;         // the top of the loop shuts down the stack
 
     if (bleFound) {
       std::string addr = bleTargetAddr.toString();
       std::string name = bleTargetName;
 
-      // O kernel pausa o Lua e mostra o dialog; só volta quando o usuário apertar S ou N
+      // The kernel pauses Lua and shows the dialog; it only returns when the user presses Y or N
       bool wants = kernelAskConnectBluetooth(name.c_str(), addr.c_str());
       if (!bluetoothEnabled) continue;
 
       if (wants) {
         if (!bleConnectMouse()) {
-          vTaskDelay(pdMS_TO_TICKS(10000));  // falhou: espera antes de oferecer de novo
+          vTaskDelay(pdMS_TO_TICKS(10000));  // failed: wait before offering again
         }
       } else {
         bleBlacklistAdd(addr);
@@ -2589,8 +2609,8 @@ void bleMouseBegin() {
 }
 
 // OS_UpdateMouseTask()
-// Não é mais necessário (o BLE roda numa task própria), mas fica exportada
-// pra não quebrar os apps Lua que já chamam essa função.
+// No longer needed (BLE runs in its own task), but it stays exported
+// so Lua apps that already call this function don't break.
 int l_OS_UpdateMouseTask(lua_State* L) {
   return 0;
 }
@@ -2616,7 +2636,7 @@ int l_OS_GetMousePosition(lua_State* L) {
   return 1;
 }
 
-// OS_IsMouse1Pressed() -> boolean (esquerdo)
+// OS_IsMouse1Pressed() -> boolean (left)
 int l_OS_IsMouse1Pressed(lua_State* L) {
   portENTER_CRITICAL(&mouseMux);
   bool b = mouseBtn1;
@@ -2625,7 +2645,7 @@ int l_OS_IsMouse1Pressed(lua_State* L) {
   return 1;
 }
 
-// OS_IsMouse2Pressed() -> boolean (direito)
+// OS_IsMouse2Pressed() -> boolean (right)
 int l_OS_IsMouse2Pressed(lua_State* L) {
   portENTER_CRITICAL(&mouseMux);
   bool b = mouseBtn2;
@@ -2634,8 +2654,8 @@ int l_OS_IsMouse2Pressed(lua_State* L) {
   return 1;
 }
 
-// OS_GetMouseDelta() -> dx, dy (movimento bruto acumulado desde a última chamada; zera ao ler)
-// Diferente de OS_GetMousePosition, não trava nas bordas da tela: ideal para câmera livre.
+// OS_GetMouseDelta() -> dx, dy (raw movement accumulated since the last call; reset on read)
+// Unlike OS_GetMousePosition, it doesn't stop at the screen edges: ideal for a free camera.
 int l_OS_GetMouseDelta(lua_State* L) {
   portENTER_CRITICAL(&mouseMux);
   int dx = mouseDX, dy = mouseDY;
@@ -2647,7 +2667,7 @@ int l_OS_GetMouseDelta(lua_State* L) {
   return 2;
 }
 
-// OS_GetMouseScrollDelta() -> integer (acumulado desde a última chamada; zera ao ler)
+// OS_GetMouseScrollDelta() -> integer (accumulated since the last call; reset on read)
 int l_OS_GetMouseScrollDelta(lua_State* L) {
   portENTER_CRITICAL(&mouseMux);
   int s = mouseScroll;
@@ -2657,16 +2677,16 @@ int l_OS_GetMouseScrollDelta(lua_State* L) {
   return 1;
 }
 
-// ===== KEYBOARD (matriz 3x10 + 2 páginas; a 2ª muda com CAPSLOCK) =====
-// KB_ROWS / KB_COLS agora são #define no topo do arquivo (ver "KEYBOARD MATRIX SIZE")
+// ===== KEYBOARD (3x10 matrix + 2 pages; the 2nd changes with CAPSLOCK) =====
+// KB_ROWS / KB_COLS are now #defines at the top of the file (see "KEYBOARD MATRIX SIZE")
 
 const int kbRowPins[KB_ROWS] = {8, 21, 41};                           // Y1..Y3 (INPUT_PULLUP)
 const int kbColPins[KB_COLS] = {48, 45, 17, 16, 40, 18, 42, 39, 47, 7}; // X1..X10
 
-// Nomes exatamente como retornados por OS_GetPressedKey ("" = sem tecla)
-// Tabela 0: página 1
-// Tabela 1: página 2
-// Tabela 2: página 2 com CAPSLOCK ativo
+// Names exactly as returned by OS_GetPressedKey ("" = no key)
+// Table 0: page 1
+// Table 1: page 2
+// Table 2: page 2 with CAPSLOCK active
 const char* const kbLayout[3][KB_ROWS][KB_COLS] = {
   {
     {"Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P"},
@@ -2685,23 +2705,23 @@ const char* const kbLayout[3][KB_ROWS][KB_COLS] = {
   }
 };
 
-bool kbMatrix[KB_ROWS][KB_COLS];       // [linha][coluna], true = pressionada
-volatile uint8_t kbLayer = 0;                   // página atual (0 ou 1)
-volatile bool kbCapsLock = false;               // CAPSLOCK ativo -> letras maiúsculas
+bool kbMatrix[KB_ROWS][KB_COLS];       // [row][column], true = pressed
+volatile uint8_t kbLayer = 0;                   // current page (0 or 1)
+volatile bool kbCapsLock = false;               // CAPSLOCK active -> uppercase letters
 volatile uint32_t kbDelayMs = KB_DEFAULT_DELAY_MS;     // delay global anti-flood (ms)
 uint32_t kbLastAcceptMs = 0;
 bool kbTimerStarted = false;
-SemaphoreHandle_t kbScanMutex = nullptr;   // o Lua e a task do kernel escaneiam a mesma matriz
+SemaphoreHandle_t kbScanMutex = nullptr;   // Lua and the kernel task scan the same matrix
 
-// Camada realmente usada em kbLayout:
-// página 0 -> tabela 0
-// página 1 -> tabela 1, ou tabela 2 se o CAPSLOCK estiver ativo
+// Layer actually used in kbLayout:
+// page 0 -> table 0
+// page 1 -> table 1, or table 2 if CAPSLOCK is active
 uint8_t keyboardEffectiveLayer() {
   if (kbLayer == 1 && kbCapsLock) return 2;
   return kbLayer;
 }
 
-// Teclas que pertencem ao kernel (nunca chegam ao Lua)
+// Keys that belong to the kernel (they never reach Lua)
 static inline bool kernelIsReservedKey(const char* name) {
   return strcmp(name, KEY_WIFI_TOGGLE) == 0 || strcmp(name, KEY_BLUETOOTH_TOGGLE) == 0;
 }
@@ -2709,11 +2729,11 @@ static inline bool kernelIsReservedKey(const char* name) {
 void keyboardInit() {
   if (!kbScanMutex) kbScanMutex = xSemaphoreCreateMutex();
   for (int l = 0; l < KB_ROWS; l++) pinMode(kbRowPins[l], INPUT_PULLUP);
-  // Colunas começam em alta impedância
+  // Columns start in high impedance
   for (int c = 0; c < KB_COLS; c++) pinMode(kbColPins[c], INPUT);
 }
 
-// true quando o timer anti-flood já terminou (ou nunca foi iniciado)
+// true when the anti-flood timer has finished (or was never started)
 bool keyboardTimerReady() {
   if (!kbTimerStarted) return true;
   return (uint32_t)(millis() - kbLastAcceptMs) >= kbDelayMs;
@@ -2724,7 +2744,7 @@ void keyboardStartTimer() {
   kbTimerStarted = true;
 }
 
-// Escaneia a matriz para dentro de 'm' (protegido por mutex: Lua e kernel podem escanear ao mesmo tempo)
+// Scans the matrix into 'm' (mutex-protected: Lua and kernel may scan at the same time)
 void keyboardScanInto(bool m[KB_ROWS][KB_COLS]) {
   if (kbScanMutex) xSemaphoreTake(kbScanMutex, portMAX_DELAY);
 
@@ -2744,8 +2764,8 @@ void keyboardScanInto(bool m[KB_ROWS][KB_COLS]) {
 }
 
 void keyboardScan() {
-  // Um app costuma chamar OS_IsKeyPressed/OS_GetPressedKey várias vezes por quadro: cada chamada varria a matriz
-  // inteira (10 colunas x pinMode/digitalWrite/5us). Reaproveita a última varredura por até 1,5 ms.
+  // An app often calls OS_IsKeyPressed/OS_GetPressedKey several times per frame: each call scanned the whole
+  // matrix (10 columns x pinMode/digitalWrite/5us). Reuses the last scan for up to 1.5 ms.
   static uint32_t lastScanUs = 0;
   static bool haveScan = false;
   const uint32_t now = (uint32_t)esp_timer_get_time();
@@ -2755,15 +2775,15 @@ void keyboardScan() {
   haveScan = true;
 }
 
-// Posição física da tecla FUNCTION (a mesma em todas as páginas)
+// Physical position of the FUNCTION key (the same on all pages)
 bool keyboardIsFunctionCell(int layer, int l, int c) {
   (void)layer;
   return (l == 2 && c == 8);
 }
 
-// true se FUNCTION (ou CAPSLOCK, na página 2) está pressionada: a tecla é consumida e não é
-// reportada ao Lua. Quem troca a página / liga o CAPSLOCK é a task do kernel (kernelTask),
-// que escaneia o teclado o tempo todo, mesmo quando o app Lua não lê o teclado.
+// true if FUNCTION (or CAPSLOCK, on page 2) is pressed: the key is consumed and not
+// reported to Lua. The kernel task (kernelTask) is what switches the page / toggles CAPSLOCK,
+// as it scans the keyboard all the time, even when the Lua app doesn't read the keyboard.
 bool keyboardHandleFunction() {
   for (int c = 0; c < KB_COLS; c++) {
     if (keyboardIsFunctionCell(kbLayer, 2, c) && kbMatrix[2][c]) return true;
@@ -2772,8 +2792,8 @@ bool keyboardHandleFunction() {
   return false;
 }
 
-// Letras são minúsculas por padrão; maiúsculas com CAPSLOCK ativo.
-// Teclas que não são uma única letra (números, símbolos, RETURN, F1...) ficam como estão.
+// Letters are lowercase by default; uppercase with CAPSLOCK active.
+// Keys that aren't a single letter (numbers, symbols, RETURN, F1...) stay as they are.
 const char* keyboardApplyCase(const char* name, char* buf) {
   if (name[0] != '\0' && name[1] == '\0' && isalpha((unsigned char)name[0])) {
     buf[0] = kbCapsLock ? toupper((unsigned char)name[0]) : tolower((unsigned char)name[0]);
@@ -2783,7 +2803,7 @@ const char* keyboardApplyCase(const char* name, char* buf) {
   return name;
 }
 
-// OS_SetKeyboardDelay(ms) - delay global (em ms) entre teclas aceitas
+// OS_SetKeyboardDelay(ms) - global delay (in ms) between accepted keys
 int l_OS_SetKeyboardDelay(lua_State* L) {
   lua_Integer ms = luaL_checkinteger(L, 1);
   if (ms < 0) ms = 0;
@@ -2792,7 +2812,7 @@ int l_OS_SetKeyboardDelay(lua_State* L) {
 }
 
 // OS_GetPressedKey() -> string | nil
-// Retorna o nome da tecla pressionada (apenas uma) ou nil se nenhuma / timer em andamento.
+// Returns the name of the pressed key (only one) or nil if none / timer running.
 int l_OS_GetPressedKey(lua_State* L) {
   kernelLuaCheckpoint();
   luaSwitchCheck(L);
@@ -2826,8 +2846,8 @@ int l_OS_GetPressedKey(lua_State* L) {
 }
 
 // OS_IsKeyPressed(key) -> boolean
-// true se a tecla pedida está pressionada (e o timer anti-flood permitiu a leitura).
-// O timer só é reiniciado quando a tecla pedida é a que foi detectada.
+// true if the requested key is pressed (and the anti-flood timer allowed the read).
+// The timer is only restarted when the requested key is the one detected.
 int l_OS_IsKeyPressed(lua_State* L) {
   const char* key = luaL_checkstring(L, 1);
 
@@ -2861,13 +2881,13 @@ int l_OS_IsKeyPressed(lua_State* L) {
   return 1;
 }
 
-// ===== KERNEL SERVICES: pausa do Lua, notificação, dialog BT, toggles Wi-Fi/BT =====
+// ===== KERNEL SERVICES: Lua pause, notification, BT dialog, Wi-Fi/BT toggles =====
 static TaskHandle_t luaTaskHandle = nullptr;
 static volatile bool luaTaskAlive = false;
 static volatile bool luaPauseReq = false;
 static volatile bool luaParked = false;
 
-// Chamado pela task Lua em pontos seguros (sem segurar SPI/SD). Se o kernel pediu pausa, bloqueia aqui.
+// Called by the Lua task at safe points (without holding SPI/SD). If the kernel asked for a pause, blocks here.
 void kernelLuaCheckpoint() {
   if (!luaPauseReq) return;
   if (xTaskGetCurrentTaskHandle() != luaTaskHandle) return;
@@ -2881,7 +2901,7 @@ static void kernelPauseLua() {
   luaPauseReq = true;
   if (!luaTaskAlive) return;
 
-  // Espera o Lua chegar no próximo checkpoint (não trava pra sempre se o Lua estiver numa conta longa)
+  // Waits for Lua to reach the next checkpoint (doesn't hang forever if Lua is in a long computation)
   uint32_t t0 = millis();
   while (!luaParked && (millis() - t0) < 400) vTaskDelay(pdMS_TO_TICKS(2));
 }
@@ -2892,9 +2912,9 @@ static void kernelResumeLua() {
   while (luaParked && (millis() - t0) < 50) vTaskDelay(pdMS_TO_TICKS(1));
 }
 
-// ----- Acesso do kernel ao display -----
-// O display agora é escrito pela tarefa de blit. Pra desenhar direto nele o kernel pausa o Lua, espera a fila de blit
-// esvaziar e toma o gPresentMutex.
+// ----- Kernel access to the display -----
+// The display is now written by the blit task. To draw on it directly, the kernel pauses Lua, waits for the blit queue
+// to drain and takes gPresentMutex.
 static void kernelDisplayBegin() {
   kernelPauseLua();
   displayWaitIdle();
@@ -2906,13 +2926,13 @@ static void kernelDisplayEnd() {
   kernelResumeLua();
 }
 
-// Repinta uma região a partir do último quadro enviado pelo Lua (com o toast por cima, se estiver ativo)
+// Repaints a region from the last frame sent by Lua (with the toast on top, if active)
 static void kernelRepaint(int x, int y, int w, int h) {
   presentRect(gLastShownIdx >= 0 ? gLastShownIdx : 0, x, y, w, h, gLastLayerIdx);
 }
 
-// ----- Notificação rápida (toast) -----
-// Renderizada 1x num sprite pequeno; o presentRect() compõe nos blocos de DMA (cantos arredondados = cor-chave).
+// ----- Quick notification (toast) -----
+// Rendered once into a small sprite; presentRect() composites it into the DMA blocks (rounded corners = color key).
 static char toastText[40] = "";
 static volatile uint32_t toastUntilMs = 0;
 
@@ -2940,7 +2960,7 @@ void kernelShowToast(const char* msg) {
   kernelDisplayEnd();
 }
 
-// Some com a notificação: repõe a área a partir do último quadro do Lua
+// Removes the notification: restores the area from Lua's last frame
 static void kernelHideToast() {
   kernelDisplayBegin();
   toastActive = false;
@@ -2948,19 +2968,40 @@ static void kernelHideToast() {
   kernelDisplayEnd();
 }
 
-// ----- Wi-Fi (gerenciador: varredura, conexão e sincronização de hora em background) -----
-volatile bool wifiEnabled = false;   // o syncTime() já deixa o Wi-Fi desligado depois do boot
+// ----- Wi-Fi (manager: background scanning, connection and time sync) -----
+volatile bool wifiEnabled = false;   // syncTime() already leaves Wi-Fi off after boot
 
-#define WIFI_CONNECT_TIMEOUT_MS 20000   // tempo máximo tentando conectar
-#define WIFI_FAILED_SHOW_MS 3000        // por quanto tempo o status "failed" fica visível pro Lua
-#define WIFI_SCAN_INTERVAL_MS 8000      // intervalo entre varreduras (enquanto alguém pede a lista)
-#define WIFI_SCAN_KEEPALIVE_MS 15000    // varre por esse tempo depois da última chamada de OS_GetFoundWifiNetworks
+#define WIFI_CONNECT_TIMEOUT_MS 20000   // maximum time trying to connect
+#define WIFI_FAILED_SHOW_MS 3000        // how long the "failed" status stays visible to Lua
+#define WIFI_SCAN_INTERVAL_MS 8000      // interval between scans (while someone is requesting the list)
+#define WIFI_SCAN_KEEPALIVE_MS 15000    // keeps scanning for this long after the last OS_GetFoundWifiNetworks call
 #define WIFI_SCAN_TIMEOUT_MS 10000
 #define WIFI_MAX_NETWORKS 24
-#define WIFI_TIME_RETRY_MS 15000        // espera entre tentativas de sincronizar a hora
+// ----- OTA: shared state (the implementation is near setup()) -----
+static volatile bool gBootComplete = false;   // setup() finished
+static volatile bool gOtaActive = false;      // update in progress: the kernel owns the display
+static volatile bool gOtaVmClosed = false;    // a task Lua fechou a VM e parou
+static volatile bool otaChecked = false;      // GitHub answered on this connection (no need to check again)
+static volatile bool otaBusy = false;         // check task running
+static volatile bool otaKernelCheckReq = false; // asks kernelTask to run the check (without creating a new task)
+static volatile uint32_t otaRetryMs = 0;      // next attempt after a failure
+static volatile uint8_t otaFails = 0;         // failures on this connection (gives up at 3)
+static volatile bool otaLuaRunReq = false;      // asks the Lua task (VM closed) to run the check
+static volatile bool otaClosedCheckReq = false; // check failed for lack of RAM: redo it with the Lua VM closed
+static volatile int otaAskState = 0;          // 0 = nothing, 1 = new release available (popup pending)
+static char otaTag[24], otaDeclined[24], otaFwUrl[256], otaZipUrl[256];
+static size_t otaFwSize = 0, otaZipSize = 0;
+static const char* volatile gOtaStatus = "";
+static volatile int gOtaProgress = 0;
+static void otaMaybeCheck();
+static void kernelRunOtaDialog();
+static void kernelOtaClosedCheck();
+static void otaCheckRun();
 
-// Credenciais salvas (cópia de SystemConfiguration["Wifi"]). O JSON só é atualizado e gravado
-// em wifiFlushPendingSave(), que roda na task Lua (a mesma que usa o SD nos outros saves).
+#define WIFI_TIME_RETRY_MS 15000        // wait between time sync attempts
+
+// Saved credentials (copy of SystemConfiguration["Wifi"]). The JSON is only updated and written
+// in wifiFlushPendingSave(), which runs in the Lua task (the same one that uses the SD for the other saves).
 static char wifiSavedSsid[33] = "";
 static char wifiSavedPass[65] = "";
 static volatile bool wifiSavePending = false;
@@ -2975,25 +3016,25 @@ static volatile bool wifiScanning = false;
 static volatile bool wifiScanNow = false;
 static volatile uint32_t wifiScanKeepUntilMs = 0;
 
-static volatile bool wifiConnReq = false;     // pedido de conexão vindo do Lua
+static volatile bool wifiConnReq = false;     // connection request coming from Lua
 static char wifiReqSsid[33] = "";
 static char wifiReqPass[65] = "";
 
-static std::vector<std::string> wifiNetworks;           // SSIDs da última varredura (mais forte primeiro)
-static SemaphoreHandle_t wifiNetMutex = nullptr;        // protege wifiNetworks
-static SemaphoreHandle_t wifiDrvMutex = nullptr;        // protege chamadas curtas ao driver (WiFi.*)
+static std::vector<std::string> wifiNetworks;           // SSIDs from the last scan (strongest first)
+static SemaphoreHandle_t wifiNetMutex = nullptr;        // protects wifiNetworks
+static SemaphoreHandle_t wifiDrvMutex = nullptr;        // protects short calls to the driver (WiFi.*)
 
 static inline void wifiLock()   { if (wifiDrvMutex) xSemaphoreTake(wifiDrvMutex, portMAX_DELAY); }
 static inline void wifiUnlock() { if (wifiDrvMutex) xSemaphoreGive(wifiDrvMutex); }
 
-#define WIFI_AUTOCONNECT_MS 12000   // tempo dado pra rede salva conectar antes de liberar scan/retry
-#define WIFI_RECONNECT_MS 15000     // intervalo entre novas tentativas na rede salva
+#define WIFI_AUTOCONNECT_MS 12000   // time given to the saved network to connect before allowing scan/retry
+#define WIFI_RECONNECT_MS 15000     // interval between new attempts on the saved network
 static volatile uint32_t wifiLastBeginMs = 0;
 
-// Chamar com o lock do driver
+// Call with the driver lock held
 static void wifiBeginSaved() {
   if (wifiSavedSsid[0] != '\0') {
-    WiFi.begin(wifiSavedSsid, wifiSavedPass[0] ? wifiSavedPass : nullptr);   // não bloqueia
+    WiFi.begin(wifiSavedSsid, wifiSavedPass[0] ? wifiSavedPass : nullptr);   // non-blocking
     wifiLastBeginMs = millis();
     Serial.printf("[WIFI] Auto-connecting to saved '%s'\n", wifiSavedSsid);
   }
@@ -3009,10 +3050,10 @@ static void wifiApply(bool on) {
     wifiFailed = false;
     wifiTimeSynced = false;
     wifiScanNow = true;
-    wifiBeginSaved();          // conecta sozinho na rede salva no SystemConfiguration
+    wifiBeginSaved();          // connects automatically to the network saved in SystemConfiguration
     Serial.println("[WIFI] ON");
   } else {
-    wifiEnabled = false;       // antes de derrubar o driver: a task Wi-Fi vê isso e abandona o que estava fazendo
+    wifiEnabled = false;       // before tearing down the driver: the Wi-Fi task sees this and abandons what it was doing
     wifiConnReq = false;
     wifiConnecting = false;
     wifiFailed = false;
@@ -3030,14 +3071,14 @@ static void wifiApply(bool on) {
   }
 }
 
-// Atualiza o JSON do sistema com as credenciais que funcionaram e grava no SD.
-// Roda no contexto da task Lua (chamada por OS_GetWifiStatus).
+// Updates the system JSON with the credentials that worked and writes it to the SD.
+// Runs in the Lua task context (called by OS_GetWifiStatus).
 static void wifiFlushPendingSave() {
   if (!wifiSavePending) return;
   wifiSavePending = false;
 
-  // const char* explícito: o ArduinoJson guarda o ponteiro (sem copiar), então o JSON sempre
-  // reflete o buffer e o documento não vai enchendo a cada nova conexão
+  // explicit const char*: ArduinoJson stores the pointer (no copy), so the JSON always
+  // reflects the buffer and the document doesn't keep filling up with each new connection
   SystemConfiguration["Wifi"]["ssid"] = (const char*)wifiSavedSsid;
   SystemConfiguration["Wifi"]["password"] = (const char*)wifiSavedPass;
   saveSystemPreferences();
@@ -3048,7 +3089,7 @@ static void wifiCollectScanResults(int n) {
 
   for (int i = 0; i < n; i++) {
     String s = WiFi.SSID(i);
-    if (s.length() == 0) continue;   // rede oculta
+    if (s.length() == 0) continue;   // hidden network
     const int rssi = WiFi.RSSI(i);
 
     bool dup = false;
@@ -3074,8 +3115,8 @@ static void wifiCollectScanResults(int n) {
   Serial.printf("[WIFI] Scan: %d networks\n", (int)found.size());
 }
 
-// Conecta (bloqueia só a task Wi-Fi). Em caso de sucesso guarda as credenciais e agenda o save;
-// a hora é sincronizada em seguida pelo loop da task.
+// Connects (blocks only the Wi-Fi task). On success, stores the credentials and schedules the save;
+// the time is then synchronized by the task loop.
 static void wifiConnectNow(const char* ssid, const char* pass) {
   Serial.printf("[WIFI] Connecting to '%s'\n", ssid);
 
@@ -3100,14 +3141,14 @@ static void wifiConnectNow(const char* ssid, const char* pass) {
   bool ok = false;
   while ((millis() - t0) < WIFI_CONNECT_TIMEOUT_MS) {
     if (!wifiEnabled) break;      // desligaram o Wi-Fi
-    if (wifiConnReq) break;       // veio outro pedido: abandona este
+    if (wifiConnReq) break;       // another request came in: abandon this one
     const wl_status_t st = WiFi.status();
     if (st == WL_CONNECTED) { ok = true; break; }
     if ((millis() - t0) > 1500 && (st == WL_CONNECT_FAILED || st == WL_NO_SSID_AVAIL)) break;
     vTaskDelay(pdMS_TO_TICKS(100));
   }
 
-  if (!wifiEnabled || wifiConnReq) return;   // o próximo pedido (ou o desligamento) cuida do estado
+  if (!wifiEnabled || wifiConnReq) return;   // the next request (or the shutdown) takes care of the state
 
   if (ok) {
     strlcpy(wifiSavedSsid, ssid, sizeof(wifiSavedSsid));
@@ -3118,7 +3159,7 @@ static void wifiConnectNow(const char* ssid, const char* pass) {
     Serial.println("[WIFI] Connection failed");
     wifiFailedAtMs = millis();
     wifiFailed = true;
-    // Volta pra rede que estava salva antes
+    // Goes back to the previously saved network
     wifiLock();
     WiFi.disconnect();
     wifiBeginSaved();
@@ -3131,7 +3172,7 @@ static void wifiTask(void* arg) {
   uint32_t lastScanMs = 0, scanStartMs = 0, nextTimeSyncMs = 0;
 
   for (;;) {
-    // ----- pedido de conexão -----
+    // ----- connection request -----
     if (wifiConnReq) {
       char ssid[33], pass[65];
       strlcpy(ssid, wifiReqSsid, sizeof(ssid));
@@ -3143,16 +3184,16 @@ static void wifiTask(void* arg) {
 
     const uint32_t now = millis();
 
-    // ----- varredura (só enquanto alguém está pedindo a lista) -----
+    // ----- scan (only while someone is requesting the list) -----
     const bool wifiLinked = (WiFi.status() == WL_CONNECTED);
     const bool haveSaved = (wifiSavedSsid[0] != '\0');
-    // Enquanto a rede salva está tentando conectar, não varre (o scan derrubaria a tentativa)
+    // While the saved network is trying to connect, don't scan (the scan would kill the attempt)
     const bool inAttempt = wifiEnabled && haveSaved && !wifiLinked && !wifiConnecting && !wifiScanStarted &&
                            (now - wifiLastBeginMs) < WIFI_AUTOCONNECT_MS;
-    // Conectado a uma rede: NÃO varre mais (a lista fica com o último resultado)
+    // Connected to a network: do NOT scan anymore (the list keeps the last result)
     const bool wantScan = wifiEnabled && !wifiConnecting && !inAttempt && !wifiLinked && (int32_t)(wifiScanKeepUntilMs - now) > 0;
 
-    // ----- mantém conectado na rede salva: se caiu / não conectou, tenta de novo -----
+    // ----- stays connected to the saved network: if it dropped / didn't connect, try again -----
     if (wifiEnabled && haveSaved && !wifiLinked && !wifiConnecting && !wifiScanStarted && !inAttempt &&
         (now - wifiLastBeginMs) >= WIFI_RECONNECT_MS) {
       wifiLock();
@@ -3191,8 +3232,8 @@ static void wifiTask(void* arg) {
       lastScanMs = now;
       wifiLock();
       WiFi.scanDelete();
-      if (WiFi.status() != WL_CONNECTED) WiFi.disconnect(false);   // cancela "connecting" pendente que derruba o scan
-      const int r = WiFi.scanNetworks(true, false);   // assíncrono, sem redes ocultas
+      if (WiFi.status() != WL_CONNECTED) WiFi.disconnect(false);   // cancels a pending "connecting" that kills the scan
+      const int r = WiFi.scanNetworks(true, false);   // asynchronous, no hidden networks
       wifiUnlock();
       Serial.printf("[WIFI] scanNetworks -> %d\n", r);
       if (r == WIFI_SCAN_RUNNING || r >= 0) {
@@ -3200,11 +3241,11 @@ static void wifiTask(void* arg) {
         wifiScanning = true;
         scanStartMs = now;
       } else {
-        lastScanMs = now - WIFI_SCAN_INTERVAL_MS + 1000;   // falhou: tenta de novo em ~1 s
+        lastScanMs = now - WIFI_SCAN_INTERVAL_MS + 1000;   // failed: try again in ~1 s
       }
     }
 
-    // ----- hora: sincroniza sempre que conectar -----
+    // ----- time: syncs whenever it connects -----
     if (wifiEnabled && !wifiConnecting) {
       if (WiFi.status() == WL_CONNECTED) {
         if (!wifiTimeSynced && (int32_t)(now - nextTimeSyncMs) >= 0) {
@@ -3222,6 +3263,10 @@ static void wifiTask(void* arg) {
         wifiTimeSynced = false;
       }
     }
+
+    // ----- OTA: 1 check per connection, only after NTP (TLS needs the time) -----
+    if (wifiTimeSynced && WiFi.status() == WL_CONNECTED) otaMaybeCheck();
+    else { otaChecked = false; otaFails = 0; }
 
     vTaskDelay(pdMS_TO_TICKS(100));
   }
@@ -3241,10 +3286,10 @@ void wifiManagerBegin() {
 }
 
 static void bluetoothApply(bool on) {
-  // Ligar ou desligar sempre zera a blacklist (nova chance de autorizar dispositivos recusados)
+  // Turning on or off always clears the blacklist (new chance to authorize refused devices)
   bleBlacklistClear();
   if (!on) mouseConnected = false;
-  bluetoothEnabled = on;   // a task BLE liga/desliga a pilha e a busca
+  bluetoothEnabled = on;   // the BLE task turns the stack and the search on/off
 }
 
 int l_OS_IsWifiEnabled(lua_State* L) {
@@ -3265,8 +3310,8 @@ int l_OS_IsBluetoothEnabled(lua_State* L) {
 }
 
 // OS_EnableWifi() / OS_DisableWifi()
-// Só age se o estado realmente mudar. Não mostra toast: o toast pausa a task Lua
-// e esperaria o próprio checkpoint dela (travaria ~400 ms se chamado daqui).
+// Only acts if the state actually changes. Shows no toast: the toast pauses the Lua task
+// and would wait for its own checkpoint (it would stall ~400 ms if called from here).
 int l_OS_EnableWifi(lua_State* L) {
   if (!wifiEnabled) wifiApply(true);
   return 0;
@@ -3278,7 +3323,7 @@ int l_OS_DisableWifi(lua_State* L) {
 }
 
 // OS_EnableBluetooth() / OS_DisableBluetooth()
-// Só age se o estado mudar (bluetoothApply também zera a blacklist de mouses recusados).
+// Only acts if the state changes (bluetoothApply also clears the blacklist of refused mice).
 int l_OS_EnableBluetooth(lua_State* L) {
   if (!bluetoothEnabled) bluetoothApply(true);
   return 0;
@@ -3290,22 +3335,22 @@ int l_OS_DisableBluetooth(lua_State* L) {
 }
 
 // OS_GetFoundWifiNetworks() -> { "ssid1", "ssid2", ... }
-// Lista (só SSIDs, sem repetição, sinal mais forte primeiro) da última varredura.
-// Enquanto for chamada de tempos em tempos, o kernel mantém varreduras em background;
-// ~15 s sem chamadas e ele para de varrer. Vazia se o Wi-Fi estiver desligado.
+// List (SSIDs only, no duplicates, strongest signal first) from the last scan.
+// As long as it is called every so often, the kernel keeps scanning in the background;
+// after ~15 s without calls it stops scanning. Empty if Wi-Fi is off.
 int l_OS_GetFoundWifiNetworks(lua_State* L) {
   const uint32_t now = millis();
-  if ((int32_t)(wifiScanKeepUntilMs - now) <= 0) wifiScanNow = true;   // ninguém pedia: varre já
+  if ((int32_t)(wifiScanKeepUntilMs - now) <= 0) wifiScanNow = true;   // nobody was asking: scan now
   wifiScanKeepUntilMs = now + WIFI_SCAN_KEEPALIVE_MS;
 
-  // Copia sob o mutex e só depois mexe na pilha do Lua (um erro de memória do Lua não pode deixar o mutex preso)
+  // Copy under the mutex and only then touch the Lua stack (a Lua memory error must not leave the mutex locked)
   std::vector<std::string> copy;
   if (wifiNetMutex && xSemaphoreTake(wifiNetMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
     copy = wifiNetworks;
     xSemaphoreGive(wifiNetMutex);
   }
 
-  // Conectado e sem varredura: garante que a rede atual apareça na lista
+  // Connected and not scanning: ensure the current network appears in the list
   if (wifiEnabled && !wifiConnecting && WiFi.status() == WL_CONNECTED) {
     std::string cur = WiFi.SSID().c_str();
     bool has = false;
@@ -3322,8 +3367,8 @@ int l_OS_GetFoundWifiNetworks(lua_State* L) {
 }
 
 // OS_ConnectWifi(ssid [, password])
-// Liga o Wi-Fi se preciso, conecta (em background), e se der certo grava ssid/senha em
-// SystemConfiguration["Wifi"] (general.json) e sincroniza a hora. Acompanhe com OS_GetWifiStatus().
+// Turns Wi-Fi on if needed, connects (in background), and on success saves ssid/password to
+// SystemConfiguration["Wifi"] (general.json) and syncs the time. Track it with OS_GetWifiStatus().
 int l_OS_ConnectWifi(lua_State* L) {
   const char* ssid = luaL_checkstring(L, 1);
   const char* pass = luaL_optstring(L, 2, "");
@@ -3332,14 +3377,14 @@ int l_OS_ConnectWifi(lua_State* L) {
   strlcpy(wifiReqSsid, ssid, sizeof(wifiReqSsid));
   strlcpy(wifiReqPass, pass, sizeof(wifiReqPass));
   wifiFailed = false;
-  wifiConnecting = true;    // já vale antes da task acordar, pro Lua não ler um status velho
+  wifiConnecting = true;    // takes effect before the task wakes up, so Lua doesn't read a stale status
   wifiConnReq = true;
   return 0;
 }
 
 // OS_GetWifiStatus() -> "off" | "idle" | "connecting" | "connected" | "failed"
-// "failed" aparece por ~3 s depois de uma tentativa de OS_ConnectWifi que não deu certo.
-// Também é aqui que as credenciais novas são gravadas no SD (precisa ser chamada de vez em quando).
+// "failed" shows for ~3 s after an OS_ConnectWifi attempt that didn't work.
+// This is also where new credentials are written to the SD (must be called from time to time).
 int l_OS_GetWifiStatus(lua_State* L) {
   wifiFlushPendingSave();
 
@@ -3365,8 +3410,8 @@ int l_OS_GetConnectedWifiSSID(lua_State* L) {
 }
 
 // OS_ForgetWifi()
-// Desconecta da rede atual e esquece as credenciais salvas (ssid/senha em SystemConfiguration["Wifi"]).
-// O Wi-Fi continua ligado (sem reconectar sozinho) e a varredura volta a funcionar.
+// Disconnects from the current network and forgets the saved credentials (ssid/password in SystemConfiguration["Wifi"]).
+// Wi-Fi stays on (without reconnecting automatically) and scanning works again.
 int l_OS_ForgetWifi(lua_State* L) {
   wifiConnReq = false;
   wifiConnecting = false;
@@ -3386,7 +3431,7 @@ int l_OS_ForgetWifi(lua_State* L) {
   wifiUnlock();
 
   wifiSavePending = true;
-  wifiFlushPendingSave();   // grava no SD agora (esta função roda na task Lua)
+  wifiFlushPendingSave();   // writes to the SD now (this function runs in the Lua task)
   wifiScanNow = true;
   Serial.println("[WIFI] Network forgotten");
   return 0;
@@ -3398,14 +3443,14 @@ int l_OS_IsWifiScanning(lua_State* L) {
   return 1;
 }
 
-// ----- Dialog "Conectar ao mouse?" (S / N) -----
-static volatile int bleAskState = 0;   // 0 = nada, 1 = pergunta pendente, 2 = S, 3 = N
+// ----- "Connect to mouse?" dialog (Y / N) -----
+static volatile int bleAskState = 0;   // 0 = nothing, 1 = question pending, 2 = Y, 3 = N
 static char bleAskName[40] = "";
 static char bleAskAddr[20] = "";
 
-// Chamada pela task BLE: bloqueia até o kernel receber S ou N
+// Called by the BLE task: blocks until the kernel receives Y or N
 bool kernelAskConnectBluetooth(const char* name, const char* addr) {
-  strlcpy(bleAskName, (name && name[0]) ? name : "(sem nome)", sizeof(bleAskName));
+  strlcpy(bleAskName, (name && name[0]) ? name : "(no name)", sizeof(bleAskName));
   strlcpy(bleAskAddr, addr ? addr : "", sizeof(bleAskAddr));
   bleAskState = 1;
   while (bleAskState == 1) vTaskDelay(pdMS_TO_TICKS(20));
@@ -3414,7 +3459,7 @@ bool kernelAskConnectBluetooth(const char* name, const char* addr) {
   return yes;
 }
 
-// Lê a posição física das teclas S/N da página 1 (funciona em qualquer página/CAPSLOCK)
+// Reads the physical position of the Y/N keys on page 1 (works on any page/CAPSLOCK)
 static bool kbKeyDownLayer0(bool m[][KB_COLS], const char* key) {
   for (int l = 0; l < KB_ROWS; l++) {
     for (int c = 0; c < KB_COLS; c++) {
@@ -3422,6 +3467,36 @@ static bool kbKeyDownLayer0(bool m[][KB_COLS], const char* key) {
     }
   }
   return false;
+}
+
+static bool kernelWaitSN() {
+  bool m[KB_ROWS][KB_COLS];
+  bool answer = false;
+  bool armed = false;   // only accepts Y/N after seeing both released (avoids answering with an already-pressed key)
+
+  for (;;) {
+    keyboardScanInto(m);
+    bool s = kbKeyDownLayer0(m, "Y");
+    bool n = kbKeyDownLayer0(m, "N");
+
+    if (!s && !n) {
+      armed = true;
+    } else if (armed) {
+      answer = s;   // Y = yes, N = no
+      break;
+    }
+    vTaskDelay(pdMS_TO_TICKS(15));
+  }
+
+  // Waits for the key to be released so it doesn't leak to Lua when it resumes
+  uint32_t t0 = millis();
+  while ((millis() - t0) < 1500) {
+    keyboardScanInto(m);
+    if (!kbKeyDownLayer0(m, "Y") && !kbKeyDownLayer0(m, "N")) break;
+    vTaskDelay(pdMS_TO_TICKS(15));
+  }
+
+  return answer;
 }
 
 static void drawBluetoothDialog(const char* name, const char* addr) {
@@ -3441,7 +3516,7 @@ static void drawBluetoothDialog(const char* name, const char* addr) {
   tft.drawString("Connect to this device?", cx, y + 32);
   tft.drawString(name, cx, y + 58);
   tft.drawString(addr, cx, y + 76);
-  tft.drawString("[S] Yes        [N] No", cx, y + 102);
+  tft.drawString("[Y] Yes        [N] No", cx, y + 102);
 }
 
 static void kernelRunBluetoothDialog() {
@@ -3449,55 +3524,31 @@ static void kernelRunBluetoothDialog() {
   strlcpy(name, bleAskName, sizeof(name));
   strlcpy(addr, bleAskAddr, sizeof(addr));
 
-  kernelDisplayBegin();     // pausa o Lua, esvazia o blit e segura o display até o fim do dialog
+  kernelDisplayBegin();     // pauses Lua, drains the blit and holds the display until the dialog ends
   toastActive = false;
   drawBluetoothDialog(name, addr);
 
-  bool m[KB_ROWS][KB_COLS];
-  bool answer = false;
-  bool armed = false;   // só aceita S/N depois de ver as duas soltas (evita responder com tecla já apertada)
+  const bool answer = kernelWaitSN();
 
-  for (;;) {
-    keyboardScanInto(m);
-    bool s = kbKeyDownLayer0(m, "S");
-    bool n = kbKeyDownLayer0(m, "N");
-
-    if (!s && !n) {
-      armed = true;
-    } else if (armed) {
-      answer = s;   // S = sim, N = não
-      break;
-    }
-    vTaskDelay(pdMS_TO_TICKS(15));
-  }
-
-  // Espera soltar a tecla pra ela não vazar pro Lua quando ele voltar
-  uint32_t t0 = millis();
-  while ((millis() - t0) < 1500) {
-    keyboardScanInto(m);
-    if (!kbKeyDownLayer0(m, "S") && !kbKeyDownLayer0(m, "N")) break;
-    vTaskDelay(pdMS_TO_TICKS(15));
-  }
-
-  // Restaura a tela inteira a partir do último quadro do Lua
+  // Restores the whole screen from Lua's last frame
   kernelRepaint(0, 0, tft.width(), tft.height());
   kernelDisplayEnd();
   bleAskState = answer ? 2 : 3;
 }
 
-// ----- HOME: volta pro /sys/src/sys.lua -----
-static volatile uint32_t gHomeWatchMs = 0;   // 0 = sem pedido de HOME pendente; senão, quando ele foi (re)armado
+// ----- HOME: back to /sys/src/sys.lua -----
+static volatile uint32_t gHomeWatchMs = 0;   // 0 = no pending HOME request; otherwise, when it was (re)armed
 
 static void kernelGoHome() {
 #if !HOME_RELOAD_IF_ALREADY_HOME
-  if (gCurrentIsHome && !gNextProgramReq) return;   // já está no sys.lua
+  if (gCurrentIsHome && !gNextProgramReq) return;   // already in sys.lua
 #endif
   Serial.println("[Kernel] HOME -> " HOME_PROGRAM_PATH);
   requestProgramSwitch(HOME_PROGRAM_PATH);
   gHomeWatchMs = millis() | 1;
 }
 
-// ----- Task do kernel: teclas WifiToggle/BluetoothToggle/HOME, toast e dialog -----
+// ----- Kernel task: WifiToggle/BluetoothToggle/HOME keys, toast and dialog -----
 static void kernelTask(void* arg) {
   bool m[KB_ROWS][KB_COLS];
   bool wifiHeld = false, btHeld = false, homeHeld = false;
@@ -3511,6 +3562,14 @@ static void kernelTask(void* arg) {
   for (;;) {
     if (bleAskState == 1) {
       kernelRunBluetoothDialog();
+    } else if (otaAskState == 1 && gLastShownIdx >= 0) {
+      kernelRunOtaDialog();
+    } else if (otaClosedCheckReq && gCurrentIsHome && gLastShownIdx >= 0 && !gOtaActive) {
+      kernelOtaClosedCheck();
+    } else if (otaKernelCheckReq) {
+      // OTA check with Lua running, on kernelTask's stack (HOME/toggles don't respond while it lasts: ~1-3 s)
+      otaKernelCheckReq = false;
+      if (!gOtaActive) otaCheckRun(); else otaBusy = false;
     }
 
     if (toastActive && (int32_t)(millis() - toastUntilMs) >= 0) {
@@ -3519,8 +3578,8 @@ static void kernelTask(void* arg) {
 
     keyboardScanInto(m);
 
-    // FUNCTION: alterna página 1 <-> 2 | CAPSLOCK (só na página 2): liga/desliga maiúsculas.
-    // Uma ação por aperto (detecta a borda), independente do app Lua estar lendo teclado.
+    // FUNCTION: toggles page 1 <-> 2 | CAPSLOCK (page 2 only): toggles uppercase.
+    // One action per press (edge detection), regardless of whether the Lua app is reading the keyboard.
     bool funcDown = false;
     for (int c = 0; c < KB_COLS; c++) {
       if (keyboardIsFunctionCell(kbLayer, 2, c) && m[2][c]) funcDown = true;
@@ -3540,7 +3599,7 @@ static void kernelTask(void* arg) {
         if (!m[l][c]) continue;
         const char* name = kbLayout[layer][l][c];
 #if KERNEL_KEY_DEBUG
-        // Imprime cada tecla nova que o kernel enxerga (mostra em que camada ele acha que está)
+        // Prints each new key the kernel sees (shows which layer it thinks it is on)
         if (!dbgPrev[l][c]) {
           Serial.printf("[KERNEL KEY] cell(%d,%d) layer=%d kbLayer=%d caps=%d name='%s'\n",
                         l, c, layer, (int)kbLayer, (int)kbCapsLock, name);
@@ -3557,13 +3616,13 @@ static void kernelTask(void* arg) {
 #endif
     uint32_t now = millis();
 
-    // Cada tecla: 1 ação por aperto e timer de 2 s entre usos
+    // Each key: 1 action per press and a 2 s timer between uses
     if (wifiDown && !wifiHeld && (!wifiUsed || (now - wifiLastMs) >= TOGGLE_KEY_COOLDOWN_MS)) {
       wifiUsed = true;
       wifiLastMs = now;
       bool on = !wifiEnabled;
       wifiApply(on);
-      kernelShowToast(on ? "Wi-Fi ativado" : "Wi-Fi desativado");
+      kernelShowToast(on ? "Wi-Fi activated" : "Wi-Fi deactivated");
     }
     wifiHeld = wifiDown;
 
@@ -3576,17 +3635,17 @@ static void kernelTask(void* arg) {
     }
     btHeld = btDown;
 
-    // HOME: uma ação por aperto (borda). Sem timer de 2 s: voltar pra home tem que responder sempre.
+    // HOME: one action per press (edge). No 2 s timer: going back home must always respond.
     if (homeDown && !homeHeld) kernelGoHome();
     homeHeld = homeDown;
 
 #if HOME_FORCE_RESTART_MS > 0
-    // Último recurso: se o programa não desenrolou (laço Lua sem chamar nenhuma API), reinicia. O boot sobe o sys.lua.
+    // Last resort: if the program didn't unwind (Lua loop calling no API), restart. Boot brings up sys.lua.
     if (gHomeWatchMs) {
       if (!gNextProgramReq) {
-        gHomeWatchMs = 0;                               // a task Lua já pegou o pedido
+        gHomeWatchMs = 0;                               // the Lua task has already picked up the request
       } else if (!luaTaskAlive || luaPauseReq) {
-        gHomeWatchMs = millis() | 1;                    // VM ociosa ou pausada pelo kernel: ainda não é travamento
+        gHomeWatchMs = millis() | 1;                    // VM idle or paused by the kernel: not a hang yet
       } else if ((uint32_t)(millis() - gHomeWatchMs) >= HOME_FORCE_RESTART_MS) {
         Serial.println("[Kernel] HOME: program didn't answer. Restarting kernel.");
         Serial.flush();
@@ -3600,7 +3659,7 @@ static void kernelTask(void* arg) {
 }
 
 void kernelServicesBegin() {
-  xTaskCreatePinnedToCore(kernelTask, "KERNEL", 8192, NULL, 2, NULL, 0);
+  xTaskCreatePinnedToCore(kernelTask, "KERNEL", KERNEL_TASK_STACK, NULL, 2, NULL, 0);
   Serial.println("Kernel services task started");
 }
 
@@ -3608,7 +3667,7 @@ int l_OS_Sleep(lua_State* L){
   kernelLuaCheckpoint();
   lua_Integer ms = luaL_checkinteger(L, 1);
   if (ms < 0) ms = 0;
-  // Dorme em fatias de 10 ms: HOME / OS_StartProgram não esperam um sleep longo terminar
+  // Sleeps in 10 ms slices: HOME / OS_StartProgram don't wait for a long sleep to end
   const uint32_t t0 = millis();
   while (!gNextProgramReq) {
     const uint32_t el = millis() - t0;
@@ -3627,10 +3686,10 @@ int l_OS_Restart(lua_State* L){
 }
 
 // ===== OS_StartProgram(path) =====
-// Fecha o programa Lua atual (a VM inteira é destruída e o estado do kernel que ele deixou é limpo, ver
-// programUnloadKernelState) e abre o programa em `path` numa VM nova.
-// Se o arquivo não existir, devolve nil, "mensagem" e o programa atual continua rodando.
-// Em caso de sucesso NÃO retorna: a execução do programa atual é abortada e a task Lua troca de programa.
+// Closes the current Lua program (the whole VM is destroyed and the kernel state it left behind is cleared, see
+// programUnloadKernelState) and opens the program at `path` in a new VM.
+// If the file doesn't exist, returns nil, "message" and the current program keeps running.
+// On success it does NOT return: the current program's execution is aborted and the Lua task switches programs.
 int l_OS_StartProgram(lua_State* L){
   Serial.println("[Kernel] Starting Another Program");
   const char* path = luaL_checkstring(L, 1);
@@ -3641,7 +3700,7 @@ int l_OS_StartProgram(lua_State* L){
     return 2;
   }
 
-  // garante a barra inicial (SD.open exige caminho absoluto)
+  // ensures the leading slash (SD.open requires an absolute path)
   char full[LUA_PROGRAM_PATH_MAX];
   if (path[0] == '/') snprintf(full, sizeof(full), "%s", path);
   else snprintf(full, sizeof(full), "/%s", path);
@@ -3655,7 +3714,7 @@ int l_OS_StartProgram(lua_State* L){
 
   Serial.printf("[Lua] OS_StartProgram -> %s\n", full);
   requestProgramSwitch(full);
-  return luaAbortForSwitch(L);   // desenrola o programa atual
+  return luaAbortForSwitch(L);   // unwinds the current program
 }
 
 int l_OS_GetKernelVersion(lua_State* L){
@@ -3794,7 +3853,7 @@ struct Font {
     uint16_t atlasH = 0;
 
     Glyph* glyphs = nullptr;
-    Glyph* lut[256] = {};          // código (0..255) -> glifo, montada no load (evita a busca linear por caractere)
+    Glyph* lut[256] = {};          // code (0..255) -> glyph, built on load (avoids a linear search per character)
     uint8_t* bitmap = nullptr;
 
     Font(const char* path){
@@ -3869,9 +3928,9 @@ struct Font {
         return nullptr;
     }
 
-    // Escreve direto no buffer do sprite (16 bpp, bytes trocados = formato do painel) recortando na mão, em vez de um
-    // drawPixel() por pixel; a divisão float por pixel virou uma tabela por coluna (1 divisão por coluna/linha do glifo).
-    // O dirty-rect é reportado 1x no fim, com a união das células dos glifos.
+    // Writes directly into the sprite buffer (16 bpp, swapped bytes = panel format), clipping manually, instead of one
+    // drawPixel() per pixel; the per-pixel float division became a per-column table (1 division per glyph column/row).
+    // The dirty rect is reported once at the end, with the union of the glyph cells.
     void drawString(LGFX_Sprite &spr,
                     const char* text,
                     int x,
@@ -3919,7 +3978,7 @@ struct Font {
             const int scaledH = (int)(gptr->h * scale);
             if(scaledW > GLYPH_COL_MAX) scaledW = GLYPH_COL_MAX;
 
-            // recorte contra o sprite
+            // clip against the sprite
             const int sx0 = drawX < 0 ? -drawX : 0;
             const int sx1 = (drawX + scaledW > sw) ? (sw - drawX) : scaledW;
             const int sy0 = drawY < 0 ? -drawY : 0;
@@ -3953,7 +4012,7 @@ struct Font {
         }
     }
 
-    // Largura (px) que drawString() vai ocupar com esse texto e tamanho
+    // Width (px) that drawString() will take with this text and size
     int measure(const char* text, int pts){
         if(!data || fontSize == 0) return 0;
 
@@ -4041,7 +4100,7 @@ int l_font_gc(lua_State* L){
 }
 
 void registerFont(lua_State* L){
-    // metatable das instâncias
+    // metatable of the instances
     luaL_newmetatable(L, "Font");               // [mt]
 
     lua_pushcfunction(L, l_font_gc);
@@ -4055,7 +4114,7 @@ void registerFont(lua_State* L){
     lua_setfield(L, -2, "__index");             // mt.__index = idx   -> [mt]
     lua_pop(L, 1);                              // []
 
-    // tabela global Font com __call
+    // global Font table with __call
     lua_newtable(L);                            // [Font]
     lua_newtable(L);                            // [Font, meta]
     lua_pushcfunction(L, l_font_constructor);
@@ -4090,172 +4149,172 @@ void registerFont(lua_State* L){
 #else
 #define HOT
 #endif
-// helpers minúsculos: forçar inline garante que NUNCA viram chamada para uma cópia na flash
+// tiny helpers: forcing inline guarantees they NEVER become a call to a copy in flash
 #define FORCE_INLINE static inline __attribute__((always_inline))
 
 // ============================ CONFIG ============================
-#define RENDER_DIV    2     // resolução interna = tela / RENDER_DIV (o blit assume 2 => 240x160)
-#define CHUNK_HR      4     // linhas internas por bloco de DMA (4 => 8 linhas de tela = 480*8 px, cabe nos blocos de DMA de 15 KB)
-#define INTERNAL_RESERVE (40 * 1024) // internal RAM que nunca é consumida pelos buffers
-#define R3D_INTERNAL_RESERVE (48 * 1024) // internal RAM que SEMPRE sobra depois de alocar z/cores 3D (Wi-Fi/BLE precisam disso ao ligar)
-#define R3D_Z_RESERVE (16 * 1024)        // reserva menor só para o z-buffer: ele tem prioridade absoluta na internal RAM
-#define R3D_COLORA_RESERVE (10 * 1024)   // cor A (buffer principal do 3D): prioridade logo depois do z-buffer
-#define R3D_FREE_ON_EXIT 1  // 1 = ao sair do programa 3D, derruba as tasks 3D e devolve z/cores (~225 KB) ao heap
-#define FORCE_PSRAM   0     // 0 = buffers "quentes" (z, cores) tentam internal RAM e caem pra PSRAM sozinhos
-                            // 1 = tudo na PSRAM (comportamento antigo, bem mais lento)
-#define SPAN_N        64    // spans maiores reduzem setup/recíprocos; UV com aproximação um pouco maior
-#define SPAN_FAR      128    // spans longos em superfícies pouco inclinadas
-static_assert(SPAN_N >= 1 && SPAN_N <= SPAN_FAR, "SPAN_N deve estar entre 1 e SPAN_FAR");
+#define RENDER_DIV    2     // internal resolution = screen / RENDER_DIV (the blit assumes 2 => 240x160)
+#define CHUNK_HR      4     // internal rows per DMA block (4 => 8 screen rows = 480*8 px, fits in the 15 KB DMA blocks)
+#define INTERNAL_RESERVE (40 * 1024) // internal RAM that is never consumed by the buffers
+#define R3D_INTERNAL_RESERVE (48 * 1024) // internal RAM that ALWAYS remains after allocating 3D z/colors (Wi-Fi/BLE need it when turning on)
+#define R3D_Z_RESERVE (16 * 1024)        // smaller reserve just for the z-buffer: it has absolute priority on internal RAM
+#define R3D_COLORA_RESERVE (10 * 1024)   // color A (main 3D buffer): priority right after the z-buffer
+#define R3D_FREE_ON_EXIT 1  // 1 = on leaving the 3D program, tears down the 3D tasks and returns z/colors (~225 KB) to the heap
+#define FORCE_PSRAM   0     // 0 = "hot" buffers (z, colors) try internal RAM and fall back to PSRAM on their own
+                            // 1 = everything in PSRAM (old behavior, much slower)
+#define SPAN_N        64    // longer spans reduce setup/reciprocals; UV with a slightly coarser approximation
+#define SPAN_FAR      128    // long spans on slightly slanted surfaces
+static_assert(SPAN_N >= 1 && SPAN_N <= SPAN_FAR, "SPAN_N must be between 1 and SPAN_FAR");
 #ifndef RENDER_DUALCORE
-#define RENDER_DUALCORE 0   // raster 3D estritamente sequencial: sem worker/atomic band scheduler
-#endif                      // o worker roda no núcleo 0 com prioridade 1 (abaixo do blit/kernel): só usa a folga que eles deixam
+#define RENDER_DUALCORE 0   // strictly sequential 3D raster: no worker/atomic band scheduler
+#endif                      // the worker runs on core 0 with priority 1 (below blit/kernel): only uses the slack they leave
 #ifndef RENDER_BANDS
-#define RENDER_BANDS  1     // single-core: uma faixa, sem duplicar prepare/projeção
+#define RENDER_BANDS  1     // single-core: one band, without duplicating prepare/projection
 #endif
-                            // (cada faixa reprojeta meshlets; menos faixas reduz trabalho duplicado, mais faixas melhora balanceamento)
+                            // (each band reprojects meshlets; fewer bands reduce duplicated work, more bands improve balancing)
 
-// ---- NOVO: otimizações (todas desligáveis pra comparar FPS) ----
+// ---- NEW: optimizations (all can be disabled to compare FPS) ----
 #ifndef AFFINE_TOL
-#define AFFINE_TOL    1.0f  // triângulo com 1/w quase constante usa textura AFIM (zero divisões por span).
+#define AFFINE_TOL    1.0f  // a triangle with nearly constant 1/w uses AFFINE texturing (zero divisions per span).
 #endif
-                            // erro máx. de textura ≈ AFFINE_TOL/4 texel. 0 desliga (volta ao 100% perspectiva)
+                            // max texture error ≈ AFFINE_TOL/4 texel. 0 disables it (back to 100% perspective)
 #ifndef ML_MAXV
-#define ML_MAXV       64    // vértices por meshlet (índices locais cabem em 1 byte => ≤ 255)
+#define ML_MAXV       64    // vertices per meshlet (local indices fit in 1 byte => ≤ 255)
 #endif
 #ifndef ML_MAXT
-#define ML_MAXT       126   // triângulos por meshlet
+#define ML_MAXT       126   // triangles per meshlet
 #endif
 #ifndef ML_SORT
-#define ML_SORT       1     // ordena meshlets frente->trás por quadro (early-z). 0 = ordem do arquivo
+#define ML_SORT       1     // sorts meshlets front->back each frame (early-z). 0 = file order
 #endif
 #ifndef BLIT_SLEEP
-#define BLIT_SLEEP    1     // 1 = o blit DORME enquanto o DMA corre (libera o núcleo 0 pro worker de raster)
+#define BLIT_SLEEP    1     // 1 = the blit SLEEPS while DMA runs (frees core 0 for the raster worker)
 #endif
 #ifndef SPI_WRITE_HZ
 #define SPI_WRITE_HZ  80000000
 #endif
 #ifndef FAST_RCP
-#define FAST_RCP      1     // 1 = recíproco por Newton em vez de divisão (o ESP32-S3 não tem divisão de float em hardware)
+#define FAST_RCP      1     // 1 = reciprocal by Newton instead of division (the ESP32-S3 has no hardware float division)
 #endif
-// ---- filtro de textura estilo Nintendo 64 (bilinear de 3 pontos) ----
+// ---- Nintendo 64 style texture filter (3-point bilinear) ----
 #ifndef TEX_TILED
-#define TEX_TILED     0     // 0 = row-major: index simples e melhor locality em UV que varre horizontal; 1 = tiled 4x4 A/B
-#endif                      // toca ~1 linha por 4 pixels em vez de ~1 por pixel (leitura linha-a-linha só é boa se u andar ao longo da linha). 0 = linear (A/B)
+#define TEX_TILED     0     // 0 = row-major: simple indexing and better locality for horizontally sweeping UVs; 1 = tiled 4x4 A/B
+#endif                      // touches ~1 line per 4 pixels instead of ~1 per pixel (row-by-row reading is only good if u advances along the row). 0 = linear (A/B)
 #ifndef TEX_FILTER
-#define TEX_FILTER    1     // 1 = filtra textura AMPLIADA (o "blurzinho" do Ocarina of Time). 0 = amostragem por ponto (original, bit a bit)
+#define TEX_FILTER    1     // 1 = filters MAGNIFIED textures (the Ocarina of Time "soft blur"). 0 = point sampling (original, bit-exact)
 #endif
 #ifndef TEXFILTER_MAXSTEP
-#define TEXFILTER_MAXSTEP 1.0f  // só filtra onde a textura anda <= este nº de texels por pixel (1.0 = ampliada / 1:1). Menor = mais barato
+#define TEXFILTER_MAXSTEP 1.0f  // only filters where the texture advances <= this many texels per pixel (1.0 = magnified / 1:1). Smaller = cheaper
 #endif
 #ifndef TEXFILTER_MIN_RUN
-#define TEXFILTER_MIN_RUN 0     // OPCIONAL (aproximação): spans com menos pixels que isto usam amostragem por ponto (pula a montagem da célula, que
-#endif                          // custa ~4 pixels de trabalho). 0 = desligado = imagem idêntica. Ex.: 2 ou 3 acelera modelos com muitos triângulos pequenos
+#define TEXFILTER_MIN_RUN 0     // OPTIONAL (approximation): spans with fewer pixels than this use point sampling (skips building the cell, which
+#endif                          // costs ~4 pixels of work). 0 = off = identical image. E.g. 2 or 3 speeds up models with many small triangles
 #if TEXFILTER_MIN_RUN > 0
 #define FILT_RUN_OK(n) ((n) >= TEXFILTER_MIN_RUN)
 #else
 #define FILT_RUN_OK(n) true
 #endif
 #ifndef TEX_BYTESWAPPED
-#define TEX_BYTESWAPPED 1   // texturas em RGB565 com os bytes trocados (formato do painel, como o buffer de cor). Cores estranhas => 0
+#define TEX_BYTESWAPPED 1   // textures in byte-swapped RGB565 (panel format, like the color buffer). Weird colors => 0
 #endif
-// ---- filtro PRÉ-CALCULADO (nada de filtro em tempo real) ----
-// No carregamento do modelo: lê a textura original -> gera uma versão (1<<TEX_BAKE_SHIFT)x maior em cada eixo com o bilinear de 3 pontos
-// do N64 já aplicado -> APAGA a original -> o modelo passa a usar SÓ a filtrada (na PSRAM). O raster só faz amostragem por ponto nela
-// (1 leitura por pixel, zero multiplicações de filtro). TEX_FILTER = 0 desliga o bake (texturas originais, amostragem por ponto).
-// Texturas usadas por algum meshlet com color-key NÃO são filtradas (misturaria a cor-chave preta nas bordas): ficam originais.
+// ---- PRE-COMPUTED filter (no real-time filtering) ----
+// On model load: reads the original texture -> generates a version (1<<TEX_BAKE_SHIFT)x larger on each axis with the N64
+// 3-point bilinear already applied -> DELETES the original -> the model then uses ONLY the filtered one (in PSRAM). The raster only point-samples it
+// (1 read per pixel, zero filter multiplications). TEX_FILTER = 0 disables the bake (original textures, point sampling).
+// Textures used by any color-keyed meshlet are NOT filtered (it would blend the black color key into the edges): they stay original.
 #ifndef TEX_BAKE_SHIFT
-#define TEX_BAKE_SHIFT 1    // fator = 1<<SHIFT por eixo (2 => 4x4 sub-amostras por texel, ocupa 16x a textura). 1 = 2x2 (4x), 2 = 4x4 (16x), 3 = 8x8 (64x), máx 4
+#define TEX_BAKE_SHIFT 1    // factor = 1<<SHIFT per axis (2 => 4x4 sub-samples per texel, takes 16x the texture). 1 = 2x2 (4x), 2 = 4x4 (16x), 3 = 8x8 (64x), max 4
 #endif
 #ifndef TEX_BAKE_MAX_DIM
-#define TEX_BAKE_MAX_DIM 256   // lado máx. (texels) da textura pré-filtrada: textura grande é pouco ampliada, então usa fator menor (menos PSRAM, menos miss de cache)
+#define TEX_BAKE_MAX_DIM 256   // max side (texels) of the pre-filtered texture: a large texture is barely magnified, so it uses a smaller factor (less PSRAM, fewer cache misses)
 #endif
 #ifndef TEX_BAKE_MAX_BYTES
-#define TEX_BAKE_MAX_BYTES (512 * 1024)   // teto por textura pré-filtrada: se passar, tenta fator menor (SHIFT-1 ... 1)
+#define TEX_BAKE_MAX_BYTES (512 * 1024)   // cap per pre-filtered texture: if exceeded, tries a smaller factor (SHIFT-1 ... 1)
 #endif
 #ifndef TEX_BAKE_PSRAM_RESERVE
-#define TEX_BAKE_PSRAM_RESERVE (1024 * 1024)   // PSRAM que SEMPRE sobra depois de gerar as texturas filtradas (Lua/buffers usam o resto)
+#define TEX_BAKE_PSRAM_RESERVE (1024 * 1024)   // PSRAM that ALWAYS remains after generating the filtered textures (Lua/buffers use the rest)
 #endif
-static_assert(TEX_BAKE_SHIFT >= 1 && TEX_BAKE_SHIFT <= 4, "TEX_BAKE_SHIFT deve estar entre 1 e 4");
+static_assert(TEX_BAKE_SHIFT >= 1 && TEX_BAKE_SHIFT <= 4, "TEX_BAKE_SHIFT must be between 1 and 4");
 #define TEX_BAKE_ON TEX_FILTER
-static int32_t gFiltLim = (int32_t)(TEXFILTER_MAXSTEP * 65536.0f);   // SEM EFEITO desde o bake (o filtro não é mais calculado em tempo real); mantido p/ Render3D_SetFilter não quebrar scripts
+static int32_t gFiltLim = (int32_t)(TEXFILTER_MAXSTEP * 65536.0f);   // NO EFFECT since the bake (the filter is no longer computed in real time); kept so Render3D_SetFilter doesn't break scripts
 #define FILT_LIM gFiltLim
 #ifndef R3D_FPS_OVERLAY
-#define R3D_FPS_OVERLAY 0   // 1 = desenha "FPS:xx.x" no canto do quadro 3D (na tarefa de blit)
+#define R3D_FPS_OVERLAY 0   // 1 = draws "FPS:xx.x" in the corner of the 3D frame (in the blit task)
 #endif
 #ifndef COLORB_INTERNAL
-#define COLORB_INTERNAL 1   // 1 = 2º buffer de cor na internal RAM (padrão). 0 = PSRAM: libera ~75 KB internos para promoteTextures()
-#endif                      // (escrita de cor é sequencial = cache da PSRAM perdoa; textura é acesso aleatório = não perdoa). Teste os dois!
+#define COLORB_INTERNAL 1   // 1 = 2nd color buffer in internal RAM (default). 0 = PSRAM: frees ~75 KB of internal RAM for promoteTextures()
+#endif                      // (color writes are sequential = the PSRAM cache forgives; texture is random access = it doesn't). Test both!
 #ifndef MODEL_DEFAULT_CULL
-#define MODEL_DEFAULT_CULL CULL_POS_AREA  // culling de faces padrão dos modelos (CULL_NONE = dupla-face). Se o modelo aparecer "do avesso": setCull("neg")
+#define MODEL_DEFAULT_CULL CULL_POS_AREA  // default face culling for models (CULL_NONE = double-sided). If the model shows up "inside out": setCull("neg")
 #endif
 #ifndef MODEL_SINGLE_SIDED_DEFAULT
-#define MODEL_SINGLE_SIDED_DEFAULT 1      // 1 = ignora o flag "dupla-face" (RZM_DOUBLE) dos meshlets do arquivo. model:setDoubleSided(true) volta a respeitá-lo
+#define MODEL_SINGLE_SIDED_DEFAULT 1      // 1 = ignores the "double-sided" flag (RZM_DOUBLE) of the file's meshlets. model:setDoubleSided(true) honors it again
 #endif
 #ifndef MODEL_FORCE_PSRAM
-#define MODEL_FORCE_PSRAM 1  // 1 = TODOS os dados de modelo (vertices, skin vertices, texturas, ossos, keyframes, pose/anim, arrays por quadro)
-#endif                       // ficam so na PSRAM: nada de allocFast(hot) nem promoteFrameData/promoteTextures movendo pra internal RAM. 0 = comportamento antigo
+#define MODEL_FORCE_PSRAM 1  // 1 = ALL model data (vertices, skin vertices, textures, bones, keyframes, pose/anim, per-frame arrays)
+#endif                       // stays only in PSRAM: no allocFast(hot) and no promoteFrameData/promoteTextures moving it to internal RAM. 0 = old behavior
 #ifndef PROMOTE_TEXTURES
-#define PROMOTE_TEXTURES (!MODEL_FORCE_PSRAM)  // promove texturas mais usadas para internal RAM, respeitando PROMOTE_RESERVE
+#define PROMOTE_TEXTURES (!MODEL_FORCE_PSRAM)  // promotes the most used textures to internal RAM, respecting PROMOTE_RESERVE
 #endif
 #ifndef PROMOTE_RESERVE
-#define PROMOTE_RESERVE (32 * 1024)   // internal RAM que SEMPRE sobra depois de promover texturas/arrays por quadro
+#define PROMOTE_RESERVE (32 * 1024)   // internal RAM that ALWAYS remains after promoting textures/per-frame arrays
 #endif
-// ---- otimizações de engine 3D: culling e oclusão (todas ligáveis/desligáveis em runtime: Render3D_SetOpt("hiz", false)) ----
+// ---- 3D engine optimizations: culling and occlusion (all can be toggled at runtime: Render3D_SetOpt("hiz", false)) ----
 #ifndef OPT_MODEL_CULL
-#define OPT_MODEL_CULL 1    // descarta o MODELO inteiro se a AABB dele estiver fora do frustum (pula o laço de todos os meshlets)
+#define OPT_MODEL_CULL 1    // discards the WHOLE MODEL if its AABB is outside the frustum (skips the loop over all meshlets)
 #endif
 #ifndef OPT_CONE
-#define OPT_CONE       1    // backface culling em BLOCO: cone de normais por meshlet (só modelos estáticos com culling ligado)
+#define OPT_CONE       1    // BLOCK backface culling: normal cone per meshlet (only static models with culling on)
 #endif
 #ifndef OPT_HIZ
-#define OPT_HIZ        0    // Hi-Z por faixa: mínimo do z-buffer por tile 8x8, reconstruído no meio do quadro
+#define OPT_HIZ        0    // per-band Hi-Z: z-buffer minimum per 8x8 tile, rebuilt mid-frame
 #endif
 #ifndef OPT_HIZ_TRI
-#define OPT_HIZ_TRI    0    // Hi-Z desativado: custo de build maior que benefício nesta cena
+#define OPT_HIZ_TRI    0    // Hi-Z disabled: build cost higher than the benefit in this scene
 #endif
 #ifndef OPT_HIZ_SPAN
-#define OPT_HIZ_SPAN   0    // Hi-Z desativado: raster sequencial sem testes por tile
+#define OPT_HIZ_SPAN   0    // Hi-Z disabled: sequential raster without per-tile tests
 #endif
 #ifndef OPT_FAR_CULL
-#define OPT_FAR_CULL   0    // plano far (camera.farZ) por meshlet. DESLIGADO por padrão: um céu grande some se passar do far
+#define OPT_FAR_CULL   0    // far plane (camera.farZ) per meshlet. OFF by default: a large sky disappears if it goes past far
 #endif
 #ifndef OPT_SMALL_CULL
-#define OPT_SMALL_CULL 0    // descarta meshlets cuja caixa projetada tem < SMALL_CULL_PX pixels (muda o visual: pode "piscar")
+#define OPT_SMALL_CULL 0    // discards meshlets whose projected box has < SMALL_CULL_PX pixels (changes the look: may "flicker")
 #endif
 #ifndef SMALL_CULL_PX
 #define SMALL_CULL_PX  1.0f
 #endif
 #ifndef HIZ_REFRESH
-#define HIZ_REFRESH    16   // reconstrói o Hi-Z a cada N meshlets desenhados (e no começo de cada modelo)
+#define HIZ_REFRESH    16   // rebuilds the Hi-Z every N drawn meshlets (and at the start of each model)
 #endif
-#define HIZ_SHIFT      3    // tile de 8x8 pixels
+#define HIZ_SHIFT      3    // 8x8 pixel tile
 #ifndef HIZ_RUN_MIN
-#define HIZ_RUN_MIN    24   // spans com mais de HIZ_RUN_MIN+1 pixels também pulam tiles ocluídos no meio (só com hizSpan)
+#define HIZ_RUN_MIN    24   // spans with more than HIZ_RUN_MIN+1 pixels also skip occluded tiles in the middle (only with hizSpan)
 #endif
 #ifndef HIZ_REFRESH_MAX
-#define HIZ_REFRESH_MAX 96  // teto do intervalo adaptativo de reconstrução do Hi-Z (cena sem oclusão não paga a varredura)
+#define HIZ_REFRESH_MAX 96  // cap of the adaptive Hi-Z rebuild interval (a scene without occlusion doesn't pay for the scan)
 #endif
-#define HIZ_MARGIN     3    // folga (em unidades de z de 16 bits) p/ erro de arredondamento de rcpf/interpolação: só oclui com certeza
-// PROFILER do 3D: 0 = desligado (padrão: zero custo, nada é compilado/impresso). 1 = imprime no Serial 1x por segundo.
-// ESTA é a única definição com valor padrão (antes havia outra, depois, com default 0: a primeira, =1, vencia e o profiler nunca desligava).
+#define HIZ_MARGIN     3    // slack (in 16-bit z units) for rcpf/interpolation rounding error: only occludes when certain
+// 3D PROFILER: 0 = off (default: zero cost, nothing is compiled/printed). 1 = prints on Serial once per second.
+// THIS is the only definition with a default value (there used to be another, later, with default 0: the first, =1, won and the profiler never turned off).
 #ifndef R3D_PROFILE
-#define R3D_PROFILE 0   // diagnóstico: agora mede clear e draw separadamente; desligue p/ FPS de produção
+#define R3D_PROFILE 0   // diagnostics: now measures clear and draw separately; turn off for production FPS
 #endif
-static_assert(ML_MAXV >= 3 && ML_MAXV <= 255, "ML_MAXV: índices locais são uint8_t");
-static_assert(ML_MAXT >= 1 && ML_MAXT <= 255, "ML_MAXT deve caber em uint8_t");
+static_assert(ML_MAXV >= 3 && ML_MAXV <= 255, "ML_MAXV: local indices are uint8_t");
+static_assert(ML_MAXT >= 1 && ML_MAXT <= 255, "ML_MAXT must fit in uint8_t");
 
-// ---- skinning / animação (.rzobj v4) ----
+// ---- skinning / animation (.rzobj v4) ----
 #ifndef MAX_BONES
-#define MAX_BONES     48    // ossos por modelo (tem que bater com MAX_BONES do glb_to_rzobj.py)
+#define MAX_BONES     48    // bones per model (must match MAX_BONES in glb_to_rzobj.py)
 #endif
 #ifndef MAX_CLIPS
-#define MAX_CLIPS     32    // clipes de animação por modelo
+#define MAX_CLIPS     32    // animation clips per model
 #endif
 
-// ---- câmera orbital
-#define ORBIT_SPEED   1.0f    // rad/s  (1.0 => volta completa em ~6,28 s, em qualquer FPS)
+// ---- orbit camera
+#define ORBIT_SPEED   1.0f    // rad/s  (1.0 => full turn in ~6.28 s, at any FPS)
 #define ORBIT_RADIUS  3.0f
-#define DT_MAX        0.100f  // s: trava o dt p/ um engasgo (carga, 1º quadro) não "teleportar" a câmera
+#define DT_MAX        0.100f  // s: clamps dt so a hiccup (loading, 1st frame) doesn't "teleport" the camera
 #define DT_MIN        0.0001f
 
 // ---- SD card ----
@@ -4282,17 +4341,17 @@ static_assert(ML_MAXT >= 1 && ML_MAXT <= 255, "ML_MAXT deve caber em uint8_t");
 #define FILE_LINK     "/link_anim.rzobj"
 #define FILE_SKY      "/field.rzobj"
 
-// Tipos ANTES de qualquer função: o Arduino insere protótipos antes da 1ª função do arquivo.
+// Types BEFORE any function: Arduino inserts prototypes before the file's 1st function.
 // Vec3, Mat4, Model forward: already defined at top of firmware (Arduino prototypes)
 
 enum { CULL_NONE = 0, CULL_POS_AREA = 1, CULL_NEG_AREA = -1 };
 
-struct SV { float x, y, iw, u, v; };   // iw = 1/w (profundidade de view invertida); iw < 0 => atrás do near
+struct SV { float x, y, iw, u, v; };   // iw = 1/w (inverted view depth); iw < 0 => behind near
 
 struct R3DOpt { bool modelCull, cone, hiz, hizTri, hizSpan, farCull, smallCull; };
 static R3DOpt gOpt = { OPT_MODEL_CULL != 0, OPT_CONE != 0, OPT_HIZ != 0, OPT_HIZ_TRI != 0, OPT_HIZ_SPAN != 0,
                        OPT_FAR_CULL != 0, OPT_SMALL_CULL != 0 };
-// contadores (só com R3D_PROFILE 1). [0] núcleo da task Lua, [1] worker, [2] prepare() (serial)
+// counters (only with R3D_PROFILE 1). [0] Lua task core, [1] worker, [2] prepare() (serial)
 struct R3DStats { uint32_t ml, frustum, cone, model, hizMl, hizTri, hizBuild, drawn, small; };
 static R3DStats gStat[3];
 #if R3D_PROFILE
@@ -4303,15 +4362,15 @@ static R3DStats gStat[3];
 
 struct Target {
   int W, H;
-  int y0, y1;          // faixa de linhas [y0,y1) que ESTE chamador pode escrever
-  HiZ* hz;             // Hi-Z desta faixa (nullptr = desligado)
+  int y0, y1;          // row band [y0,y1) that THIS caller may write
+  HiZ* hz;             // this band's Hi-Z (nullptr = off)
   R3DStats* st;        // contadores deste contexto
-  uint16_t *color;     // RGB565, bytes já trocados (formato do painel)
-  uint16_t *depth;     // 16 bits de 1/w escalado; 0 = infinito
-  SV *sv;              // vértices projetados do meshlet atual (ML_MAXV entradas, internal RAM)
-  uint8_t *oc;         // outcode de frustum de cada vértice (bit0 L, 1 R, 2 B, 3 T, 4 near)
+  uint16_t *color;     // RGB565, bytes already swapped (panel format)
+  uint16_t *depth;     // 16 bits of scaled 1/w; 0 = infinity
+  SV *sv;              // projected vertices of the current meshlet (ML_MAXV entries, internal RAM)
+  uint8_t *oc;         // frustum outcode of each vertex (bit0 L, 1 R, 2 B, 3 T, 4 near)
   float nearW;
-  float depthScale;    // 60000 * near  (1/w máx = 1/near)
+  float depthScale;    // 60000 * near  (max 1/w = 1/near)
 };
 
 struct __attribute__((packed)) RzHeader {
@@ -4342,43 +4401,43 @@ struct __attribute__((packed)) RzTexEntry {
 #define RZM_KEY    2
 #define RZ_SKIN    8
 
-// Estruturas do bloco de skin (v4). Layout natural (sem packed): os tamanhos batem com o arquivo e o acesso a float é alinhado.
+// Skin block structures (v4). Natural layout (not packed): sizes match the file and float access is aligned.
 struct RzSkinHdr   { uint16_t boneCount, clipCount; uint32_t reserved; float root[12]; };                      // 56 B
 struct SkBone      { int16_t parent; uint16_t pad; float t[3]; float q[4]; float s[3]; float inv[12]; };        // 92 B
 struct RzClipEntry { char name[20]; uint16_t nFrames; uint16_t flags; float duration; };                       // 28 B
 struct AKey        { float t[3]; int16_t q[4]; float s[3]; };                                                  // 32 B
 static_assert(sizeof(RzSkinHdr) == 56 && sizeof(SkBone) == 92 && sizeof(RzClipEntry) == 28 && sizeof(AKey) == 32,
-              "layout do bloco de skin difere do .rzobj v4");
+              "skin block layout differs from .rzobj v4");
 struct AnimClip    { char name[20]; uint16_t nFrames; uint16_t flags; float duration; AKey* keys; };
 
-// Meshlet = até ML_MAXV vértices / ML_MAXT triângulos contíguos de UMA sub-malha, com AABB própria.
-// Vértices (pos+uv) ficam num pool contíguo e os triângulos usam índices LOCAIS de 1 byte:
-// culling fino por frustum e por faixa de linhas, e leitura sequencial da PSRAM.
+// Meshlet = up to ML_MAXV vertices / ML_MAXT contiguous triangles of ONE sub-mesh, with its own AABB.
+// Vertices (pos+uv) live in a contiguous pool and triangles use 1-byte LOCAL indices:
+// fine culling by frustum and by row band, and sequential PSRAM reads.
 struct Vtx { float x, y, z, u, v; };
 struct Meshlet {
-  float    c[3], h[3];     // centro e meia-extensão da AABB (espaço do modelo)
-  uint32_t vOff;           // 1º vértice no vpool
-  uint32_t tOff;           // 1º triângulo no tpool (3 bytes por triângulo)
+  float    c[3], h[3];     // AABB center and half-extent (model space)
+  uint32_t vOff;           // 1st vertex in vpool
+  uint32_t tOff;           // 1st triangle in tpool (3 bytes per triangle)
   uint8_t  nv, nt;
   int16_t  tex;
   uint16_t flags;
-  int8_t   ca[3];          // eixo do cone de normais (x127), espaço do modelo
-  uint8_t  cc;             // corte do cone x255 (já com folga). 255 = sem cone utilizável (normais muito espalhadas)
+  int8_t   ca[3];          // normal cone axis (x127), model space
+  uint8_t  cc;             // cone cutoff x255 (slack already included). 255 = no usable cone (normals too spread out)
 };
-struct TexData { uint16_t* data; int w, h; bool repeat; uint8_t bs; };   // data = textura FINAL: bs > 0 => já filtrada, (w<<bs) x (h<<bs) texels (a original foi apagada); bs = 0 => original. w,h = dimensões ORIGINAIS (UV)
+struct TexData { uint16_t* data; int w, h; bool repeat; uint8_t bs; };   // data = FINAL texture: bs > 0 => already filtered, (w<<bs) x (h<<bs) texels (the original was deleted); bs = 0 => original. w,h = ORIGINAL dimensions (UV)
 
 // @@SKIN_STRUCTS_BEGIN
-// ---- skinning preguiçoso: dados ESTÁTICOS por meshlet (compartilhados entre instâncias) ----
-// Meshlet "rígido" = todos os vértices presos a UM osso com peso 255 (ou todos estáticos, bone = 255): a pose dele é uma
-// única matriz => AABB exata por transformação da caixa de bind, skinning sem pesos e cone de backface (no espaço do osso).
-// Meshlet "misto": uma caixa de bind POR OSSO que influencia (SkBox). Como cada vértice skinned é uma combinação convexa
-// (pesos somam 255) de P_k * p, ele fica dentro da união das caixas P_k * caixa_k => AABB conservativa SEM tocar nos vértices.
-static_assert(MAX_BONES <= 63, "mascara de ossos por meshlet e uint64_t (slot MAX_BONES = estatico)");
-struct SkMl  { float bc[3], bh[3]; uint16_t nb; uint8_t rigid, bone; uint32_t boxOff; };   // 32 B  (bc/bh = AABB no bind pose)
-struct SkBox { float c[3], h[3]; uint8_t bone; uint8_t pad[3]; };                          // 28 B  (bone 255 = vértices estáticos)
-static_assert(sizeof(SkMl) == 32 && sizeof(SkBox) == 28, "layout SkMl/SkBox");
+// ---- lazy skinning: STATIC per-meshlet data (shared between instances) ----
+// "Rigid" meshlet = all vertices bound to ONE bone with weight 255 (or all static, bone = 255): its pose is a single
+// matrix => exact AABB by transforming the bind box, weightless skinning and backface cone (in bone space).
+// "Mixed" meshlet: one bind box PER influencing BONE (SkBox). Since each skinned vertex is a convex combination
+// (weights sum to 255) of P_k * p, it lies within the union of boxes P_k * box_k => conservative AABB WITHOUT touching vertices.
+static_assert(MAX_BONES <= 63, "per-meshlet bone mask is uint64_t (slot MAX_BONES = static)");
+struct SkMl  { float bc[3], bh[3]; uint16_t nb; uint8_t rigid, bone; uint32_t boxOff; };   // 32 B  (bc/bh = AABB in bind pose)
+struct SkBox { float c[3], h[3]; uint8_t bone; uint8_t pad[3]; };                          // 28 B  (bone 255 = static vertices)
+static_assert(sizeof(SkMl) == 32 && sizeof(SkBox) == 28, "SkMl/SkBox layout");
 
-// caixa (c,h) transformada pela matriz afim 3x4 P: centro exato e meia-extensão |A|*h (AABB da caixa girada)
+// box (c,h) transformed by the 3x4 affine matrix P: exact center and half-extent |A|*h (AABB of the rotated box)
 FORCE_INLINE void skXformBox(const float* P, const float* c, const float* h, float* oc, float* oh) {
   oc[0] = P[0]*c[0] + P[1]*c[1] + P[2]*c[2]  + P[3];
   oc[1] = P[4]*c[0] + P[5]*c[1] + P[6]*c[2]  + P[7];
@@ -4388,8 +4447,8 @@ FORCE_INLINE void skXformBox(const float* P, const float* c, const float* h, flo
   oh[2] = fabsf(P[8])*h[0] + fabsf(P[9])*h[1] + fabsf(P[10])*h[2];
 }
 
-// Normaliza os 4 pesos de UM vértice (sk[0..3] ossos, sk[4..7] pesos): ossos fora do esqueleto -> 0, pesos nulos compactados
-// para o início, soma EXATAMENTE 255 (a conservatividade da AABB depende disso). Todos os pesos nulos => estático.
+// Normalizes the 4 weights of ONE vertex (sk[0..3] bones, sk[4..7] weights): bones outside the skeleton -> 0, zero weights packed
+// toward the start, sum EXACTLY 255 (the AABB's conservativeness depends on it). All weights zero => static.
 static void normalizeSkinWeights(uint8_t* sk, int boneCnt) {
   int bi[4], w[4], m = 0, sum = 0;
   for (int k = 0; k < 4; ++k) if (sk[4 + k]) { bi[m] = (sk[k] >= boneCnt) ? 0 : sk[k]; w[m] = sk[4 + k]; sum += w[m]; ++m; }
@@ -4405,8 +4464,8 @@ static void normalizeSkinWeights(uint8_t* sk, int boneCnt) {
   for (int k = 0; k < 4; ++k) { sk[k] = (uint8_t)(k < m ? bi[k] : 0); sk[4 + k] = (uint8_t)(k < m ? w[k] : 0); }
 }
 
-// Backface em bloco: true se TODAS as faces do meshlet viram as costas p/ a câmera. (c,h) e (ex,ey,ez) no MESMO espaço do
-// cone (ca/cc foram medidos no bind pose); sg = ±1/127 conforme a mão da projeção (ver Model::prepare).
+// Block backface: true if ALL faces of the meshlet face away from the camera. (c,h) and (ex,ey,ez) in the SAME space as the
+// cone (ca/cc were measured in bind pose); sg = ±1/127 according to projection handedness (see Model::prepare).
 FORCE_INLINE bool coneBackfacing(const int8_t* ca, unsigned cc, const float* c, const float* h, float ex, float ey, float ez, float sg) {
   const float vx = c[0] - ex, vy = c[1] - ey, vz = c[2] - ez;
   const float D = (vx*(float)ca[0] + vy*(float)ca[1] + vz*(float)ca[2]) * sg - (h[0] + h[1] + h[2]) * 1.01f;
@@ -4415,9 +4474,9 @@ FORCE_INLINE bool coneBackfacing(const int8_t* ca, unsigned cc, const float* c, 
   return D * D > cut * cut * (vx*vx + vy*vy + vz*vz);
 }
 
-// Meshlet rígido num osso b: a projeção do meshlet com a matriz P=pose[b] equivale à do bind pose com a câmera em P^-1*eye
-// e orientação multiplicada por sign(det A) (e3' = e3 * det A). Calcula (eye local, sg local) de TODOS os ossos; sg = 0 => osso
-// singular (sem cone). out[b] = { ex, ey, ez, sg }.
+// Rigid meshlet on bone b: projecting the meshlet with matrix P=pose[b] is equivalent to the bind pose with the camera at P^-1*eye
+// and orientation multiplied by sign(det A) (e3' = e3 * det A). Computes (local eye, local sg) for ALL bones; sg = 0 => singular
+// bone (no cone). out[b] = { ex, ey, ez, sg }.
 static void skBoneEyes(const float* pose, int boneCnt, const float* eye, float coneSgn, float (*out)[4]) {
   for (int b = 0; b < boneCnt; ++b) {
     const float* P = pose + 12 * b;
@@ -4429,7 +4488,7 @@ static void skBoneEyes(const float* pose, int boneCnt, const float* eye, float c
     const float c20 = a01*a12 - a02*a11, c21 = a02*a10 - a00*a12, c22 = a00*a11 - a01*a10;
     const float id = 1.0f / det;
     const float dx = eye[0] - P[3], dy = eye[1] - P[7], dz = eye[2] - P[11];
-    out[b][0] = (c00*dx + c10*dy + c20*dz) * id;      // A^-1 = adj/det: linha i = coluna i dos cofatores
+    out[b][0] = (c00*dx + c10*dy + c20*dz) * id;      // A^-1 = adj/det: row i = column i of the cofactors
     out[b][1] = (c01*dx + c11*dy + c21*dz) * id;
     out[b][2] = (c02*dx + c12*dy + c22*dz) * id;
     out[b][3] = (det > 0.0f) ? coneSgn : -coneSgn;
@@ -4437,15 +4496,15 @@ static void skBoneEyes(const float* pose, int boneCnt, const float* eye, float c
 }
 // @@SKIN_STRUCTS_END
 
-// contexto do construtor de meshlets (tipo declarado aqui: o Arduino gera protótipos antes da 1ª função)
+// meshlet builder context (type declared here: Arduino generates prototypes before the 1st function)
 struct MeshletBuild {
   const float* pos; const float* uv; const uint32_t* idx; uint32_t V;
-  uint16_t* map;                      // id global -> índice local (0xFFFF = fora do meshlet atual)
-  Meshlet* ml; Vtx* vp; uint8_t* tp;  // nullptr na passada de contagem
-  const uint8_t* sk; uint8_t* sp;     // pesos por vértice (8 B: 4 ossos + 4 pesos) de entrada / saída (sp só na 2ª passada)
-  uint32_t nMl, nV, nT;               // totais emitidos
-  uint32_t used[ML_MAXV];             // ids globais do meshlet em construção
-  uint8_t  ltri[ML_MAXT * 3];         // triângulos locais do meshlet em construção
+  uint16_t* map;                      // global id -> local index (0xFFFF = not in the current meshlet)
+  Meshlet* ml; Vtx* vp; uint8_t* tp;  // nullptr in the counting pass
+  const uint8_t* sk; uint8_t* sp;     // per-vertex weights (8 B: 4 bones + 4 weights) input / output (sp only in the 2nd pass)
+  uint32_t nMl, nV, nT;               // emitted totals
+  uint32_t used[ML_MAXV];             // global ids of the meshlet being built
+  uint8_t  ltri[ML_MAXT * 3];         // local triangles of the meshlet being built
   uint32_t nu, nt;
   int tex; uint16_t flags;
 };
@@ -4461,7 +4520,7 @@ static void errf(const char* fmt, ...) {
   va_list ap; va_start(ap, fmt);
   vsnprintf(tmp, sizeof(tmp), fmt, ap);
   va_end(ap);
-  Serial.printf("[ERRO] %s\n", tmp);
+  Serial.printf("[ERROR] %s\n", tmp);
   size_t n = strlen(tmp);
   if (gErrLen + n + 2 < sizeof(gErr)) {
     memcpy(gErr + gErrLen, tmp, n);
@@ -4471,8 +4530,8 @@ static void errf(const char* fmt, ...) {
   }
 }
 
-// Alocador. hot=true  -> buffers acessados pixel a pixel (z, cor): tenta internal RAM primeiro.
-//           hot=false -> dados do SD (vértices, texturas): sempre PSRAM, pra não gastar a internal RAM.
+// Allocator. hot=true  -> buffers accessed pixel by pixel (z, color): tries internal RAM first.
+//           hot=false -> SD data (vertices, textures): always PSRAM, to avoid spending internal RAM.
 static void* allocFast(size_t bytes, const char* name, bool hot) {
   void* p = nullptr;
   const char* where = "internal RAM";
@@ -4481,12 +4540,12 @@ static void* allocFast(size_t bytes, const char* name, bool hot) {
     p = heap_caps_malloc(bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
 #endif
   if (!p) { p = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT); where = "PSRAM"; }
-  Serial.printf("  %-14s %7u B -> %s\n", name, (unsigned)bytes, p ? where : "FALHOU!");
-  if (!p) errf("sem memoria: %s (%u B)", name, (unsigned)bytes);
+  Serial.printf("  %-14s %7u B -> %s\n", name, (unsigned)bytes, p ? where : "FAILED!");
+  if (!p) errf("out of memory: %s (%u B)", name, (unsigned)bytes);
   return p;
 }
 
-// buffer temporário (só durante o load): libera sozinho em qualquer saída da função
+// temporary buffer (only during load): frees itself on any function exit
 struct Scoped {
   void* p = nullptr;
   ~Scoped() { release(); }
@@ -4514,11 +4573,11 @@ inline Mat4 matRotY(float a){ Mat4 M=matIdentity(); float c=cosf(a), s=sinf(a); 
 inline Mat4 matRotZ(float a){ Mat4 M=matIdentity(); float c=cosf(a), s=sinf(a); M.m[0][0]=c; M.m[0][1]=-s; M.m[1][0]=s; M.m[1][1]=c; return M; }
 inline Mat4 matMul(const Mat4 &A,const Mat4 &B){ Mat4 R={}; for(int i=0;i<4;i++) for(int j=0;j<4;j++){ float s=0; for(int k=0;k<4;k++) s+=A.m[i][k]*B.m[k][j]; R.m[i][j]=s; } return R; }
 
-// ---- helpers de skinning (matrizes afins 3x4, linha-maior, última linha implícita 0 0 0 1) ----
-static float gBoneEye[MAX_BONES][4];  // scratch de prepare(): câmera no espaço de cada osso (serial, 1 modelo por vez)
-static float gWorld[MAX_BONES][12];   // scratch do cálculo de pose: só o fluxo do loop() usa (updateAnim roda fora do quadro)
+// ---- skinning helpers (3x4 affine matrices, row-major, implicit last row 0 0 0 1) ----
+static float gBoneEye[MAX_BONES][4];  // prepare() scratch: camera in each bone's space (serial, 1 model at a time)
+static float gWorld[MAX_BONES][12];   // pose computation scratch: only the loop() flow uses it (updateAnim runs outside the frame)
 
-// O = A * B (O não pode alias A nem B)
+// O = A * B (O must not alias A or B)
 FORCE_INLINE void mul34(const float* A, const float* B, float* O) {
   for (int r = 0; r < 3; ++r) {
     const float a0 = A[4*r], a1 = A[4*r+1], a2 = A[4*r+2], a3 = A[4*r+3];
@@ -4528,8 +4587,8 @@ FORCE_INLINE void mul34(const float* A, const float* B, float* O) {
     O[4*r+3] = a0*B[3] + a1*B[7] + a2*B[11] + a3;
   }
 }
-// 1/sqrt(x) sem sqrtf nem divisão (o S3 faz as duas em software): chute por bits + 1 Newton, erro relativo ~5e-6
-// (de sobra p/ normalizar quaternion). Só p/ x > 0 e finito.
+// 1/sqrt(x) without sqrtf or division (the S3 does both in software): bit-trick guess + 1 Newton, relative error ~5e-6
+// (more than enough to normalize quaternions). Only for finite x > 0.
 FORCE_INLINE float rsqrtf1(float x) {
 #if FAST_RCP
   union { float f; uint32_t i; } u; u.f = x; u.i = 0x5F375A86u - (u.i >> 1);
@@ -4573,26 +4632,26 @@ Mat4 perspective(float fovY,float aspect,float zn,float zf){
 }
 
 // ==== RASTER BEGIN ==========================================================
-//  - z-buffer guarda 1/w (maior = mais perto), limpo com 0.
-//  - textura com correção de perspectiva a cada SPAN_N pixels (trechos encadeados: 1 ponto exato por trecho).
-//  - NOVO: triângulos com 1/w quase constante usam interpolação AFIM de u,v (sem nenhuma divisão por span).
-//  - wrap REPEAT (potência de 2, índice por shift) ou CLAMP; color-key 0x0000.
-//  - triângulos que cruzam o near são recortados.
-//  - todo desenho respeita a faixa de linhas [T.y0, T.y1), permitindo 2 núcleos no mesmo quadro.
+//  - z-buffer stores 1/w (larger = closer), cleared with 0.
+//  - perspective-correct texturing every SPAN_N pixels (chained segments: 1 exact point per segment).
+//  - NEW: triangles with nearly constant 1/w use AFFINE u,v interpolation (no division per span).
+//  - REPEAT wrap (power of 2, index by shift) or CLAMP; color key 0x0000.
+//  - triangles crossing near are clipped.
+//  - all drawing respects the row band [T.y0, T.y1), allowing 2 cores on the same frame.
 
 #define ZFRAC 12
 
-static float INV_N[SPAN_FAR + 1];   // 1/n; preenchida em setup() por initInvTable()
+static float INV_N[SPAN_FAR + 1];   // 1/n; filled in setup() by initInvTable()
 static void initInvTable() {
   INV_N[0] = 0.0f;
   for (int i = 1; i <= SPAN_FAR; ++i) INV_N[i] = 1.0f / (float)i;
 }
 
 FORCE_INLINE int ceilToInt(float f) { int i = (int)f; return (f > (float)i) ? i + 1 : i; }
-// floor sem chamar a libm (válido p/ |f| < 2^30; aqui os valores são coordenadas de textura)
+// floor without calling libm (valid for |f| < 2^30; here the values are texture coordinates)
 FORCE_INLINE float floorFast(float f) { const int i = (int)f; return (float)(i - (f < (float)i)); }
-// 1/x sem divisão: chute inicial por truque de bits + 2 (rcpf) ou 3 (rcpf3) iterações de Newton.
-// erro relativo máx.: 6.6e-6 (2 it) / 1.5e-7 (3 it). Só p/ x != 0 e finito (todos os usos abaixo garantem isso).
+// 1/x without division: initial guess by bit trick + 2 (rcpf) or 3 (rcpf3) Newton iterations.
+// max relative error: 6.6e-6 (2 it) / 1.5e-7 (3 it). Only for finite x != 0 (all uses below guarantee this).
 FORCE_INLINE float rcpf(float x) {
 #if FAST_RCP
   union { float f; uint32_t i; } u; u.f = x; u.i = 0x7EF311C7u - u.i;
@@ -4616,14 +4675,14 @@ FORCE_INLINE float rcpf3(float x) {
   return 1.0f / x;
 #endif
 }
-// 1/n EXATO p/ n potência de 2 (monta o expoente direto)
+// EXACT 1/n for power-of-2 n (builds the exponent directly)
 FORCE_INLINE float pow2Inv(int n) { union { uint32_t i; float f; } u; u.i = (uint32_t)(127 - __builtin_ctz((unsigned)n)) << 23; return u.f; }
 FORCE_INLINE float min3f(float a, float b, float c) { float m = a < b ? a : b; return m < c ? m : c; }
 FORCE_INLINE float max3f(float a, float b, float c) { float m = a > b ? a : b; return m > c ? m : c; }
 
-// ---- layout da textura ----
-// Índice de um texel = texRow(y) + texCol(x) (separável). TEX_TILED: blocos 4x4 (tile = 16 texels * 2 B = 32 B), tiles em ordem de linha,
-// largura em tiles = tpr = (tw+3)>>2 (o excedente de largura/altura é preenchido com 0 no load e nunca é lido: clamp/wrap usam tw/th reais).
+// ---- texture layout ----
+// A texel's index = texRow(y) + texCol(x) (separable). TEX_TILED: 4x4 blocks (tile = 16 texels * 2 B = 32 B), tiles in row order,
+// width in tiles = tpr = (tw+3)>>2 (the excess width/height is filled with 0 on load and never read: clamp/wrap use the real tw/th).
 #if TEX_TILED
 FORCE_INLINE int texRowOff(int y, int tw, int tws, int tpr, bool rep) { (void)tw; (void)tws; (void)rep; return (((y >> 2) * tpr) << 4) + ((y & 3) << 2); }
 FORCE_INLINE int texColOff(int x) { return ((x >> 2) << 4) + (x & 3); }
@@ -4631,7 +4690,7 @@ FORCE_INLINE int texColOff(int x) { return ((x >> 2) << 4) + (x & 3); }
 FORCE_INLINE int texRowOff(int y, int tw, int tws, int tpr, bool rep) { (void)tpr; return rep ? (y << tws) : y * tw; }
 FORCE_INLINE int texColOff(int x) { return x; }
 #endif
-// bytes que a textura ocupa na memória (com o preenchimento dos blocos)
+// bytes the texture occupies in memory (including block padding)
 static inline size_t texBytes(int w, int h) {
 #if TEX_TILED
   return (size_t)((w + 3) >> 2) * (size_t)((h + 3) >> 2) * 32;
@@ -4639,7 +4698,7 @@ static inline size_t texBytes(int w, int h) {
   return (size_t)w * (size_t)h * 2;
 #endif
 }
-// Offsets de coluna/linha de uma coordenada inteira (wrap por máscara p/ REPEAT, clamp p/ o resto)
+// Column/row offsets of an integer coordinate (mask wrap for REPEAT, clamp otherwise)
 template<bool REP> FORCE_INLINE int texColAt(int x, int twm) {
   if (REP) return texColOff(x & twm);
   return texColOff(x < 0 ? 0 : (x > twm ? twm : x));
@@ -4654,27 +4713,27 @@ FORCE_INLINE uint16_t texel(const uint16_t* __restrict tex, int tx, int ty, int 
   return tex[texRowAt<REP>(ty, thm, tw, tws, tpr) + texColAt<REP>(tx, twm)];
 }
 
-// ---- bilinear de 3 pontos do N64 ----
-// Em vez de 4 texels, usa os 3 do TRIÂNGULO da célula onde a amostra cai (superior-esquerdo se fu+fv<1, senão inferior-direito):
-//   fu+fv <  1:  t00 + fu*(t10-t00) + fv*(t01-t00)      pesos (1-fu-fv, fu, fv)
-//   fu+fv >= 1:  t11 + (1-fu)*(t01-t11) + (1-fv)*(t10-t11)  pesos (fu+fv-1, 1-fu, 1-fv)
-// É isso que dá o aspecto "borrado com diagonais" do Ocarina. A amostra é no CENTRO do texel (u-0,5), como no N64.
-// Pesos em 5 bits (somam 32) e mistura dos 3 canais de uma vez: cada canal vira um campo de 32 bits com folga p/ o produto.
+// ---- N64 3-point bilinear ----
+// Instead of 4 texels, uses the 3 of the cell TRIANGLE where the sample falls (top-left if fu+fv<1, otherwise bottom-right):
+//   fu+fv <  1:  t00 + fu*(t10-t00) + fv*(t01-t00)      weights (1-fu-fv, fu, fv)
+//   fu+fv >= 1:  t11 + (1-fu)*(t01-t11) + (1-fv)*(t10-t11)  weights (fu+fv-1, 1-fu, 1-fv)
+// This is what gives Ocarina its "blurry with diagonals" look. The sample is at the texel CENTER (u-0.5), as on the N64.
+// 5-bit weights (sum to 32) and all 3 channels blended at once: each channel becomes a field in 32 bits with headroom for the product.
 //
-// Layout dos campos (escolhido p/ NÃO precisar desfazer o byte-swap do painel nem por texel nem por pixel):
-//   R em 0..4 (produto por peso ocupa 0..9) | G em 10..15 (10..20) | B em 21..25 (21..30)  -> nenhum produto invade o vizinho.
-// O texel do painel (bytes trocados) tem G partido em 0..2 e 13..15; os dois pedaços caem em 10..12 e 13..15 do campo com 2 shifts.
-// Resultado BIT A BIT igual ao da versão anterior (mesmos pesos, mesma truncagem por canal), só com bem menos instruções.
+// Field layout (chosen so there is NO need to undo the panel byte swap, neither per texel nor per pixel):
+//   R in 0..4 (product by weight occupies 0..9) | G in 10..15 (10..20) | B in 21..25 (21..30)  -> no product spills into its neighbor.
+// The panel texel (swapped bytes) has G split into 0..2 and 13..15; both pieces land in 10..12 and 13..15 of the field with 2 shifts.
+// Result is BIT-EXACT with the previous version (same weights, same per-channel truncation), just with far fewer instructions.
 #define FX_MASK 0x03E0FC1Fu
 FORCE_INLINE uint32_t ex565(uint32_t s) {
 #if TEX_BYTESWAPPED
-  return ((s >> 3) | (s << 13)) & FX_MASK;                 // texel do painel (bytes trocados) -> campos
+  return ((s >> 3) | (s << 13)) & FX_MASK;                 // panel texel (swapped bytes) -> fields
 #else
-  return ((s >> 11) | (s << 5) | (s << 21)) & FX_MASK;     // RGB565 nativo -> campos
+  return ((s >> 11) | (s << 5) | (s << 21)) & FX_MASK;     // native RGB565 -> fields
 #endif
 }
-// soma ponderada (pesos somam 32) -> texel no formato do painel. O resultado de cada canal está nos 5/6 bits ALTOS do produto
-// (bits 5..9 / 15..20 / 26..30): um shift + uma máscara por metade já os coloca no lugar final, sem montar o RGB565 nativo antes.
+// weighted sum (weights sum to 32) -> texel in panel format. Each channel's result is in the HIGH 5/6 bits of the product
+// (bits 5..9 / 15..20 / 26..30): one shift + one mask per half already puts them in their final place, without building native RGB565 first.
 FORCE_INLINE uint16_t fxPack(uint32_t sum) {
 #if TEX_BYTESWAPPED
   return (uint16_t)(((sum >> 2) & 0xE0F8u) | ((sum >> 18) & 0x1F07u));
@@ -4682,16 +4741,16 @@ FORCE_INLINE uint16_t fxPack(uint32_t sum) {
   return (uint16_t)((sum >> 26) | ((sum >> 10) & 0x07E0u) | ((sum << 6) & 0xF800u));
 #endif
 }
-// ---- versão com cache de célula (usada pelos laços de span) ----
-// Com a textura AMPLIADA (<= 1 texel por pixel) vários pixels seguidos caem na mesma célula 2x2 (x0,y0). Guardamos os 4 texels
-// já expandidos (ex565) e só recarregamos quando a célula muda: o resultado é IDÊNTICO ao filtro sem cache, mas poupa leituras da
-// PSRAM/internal + expansões por pixel na maioria dos pixels. u,v chegam JÁ com o deslocamento de meio texel (-0x8000)
-// aplicado 1x no início do trecho (aritmética inteira: u += du é linear, então somar antes ou depois dá o mesmo valor).
-// A célula é função só de (x0,y0) CRUS (wrap/clamp são aplicados ao ler), então o mesmo TexCell pode atravessar os trechos de um
-// span (ver fillSpan): se o ponto inicial do trecho seguinte cai na mesma célula ou numa vizinha, nada é recarregado.
-// (struct TexCell definida no topo do arquivo, junto dos tipos R3D: o Arduino gera protótipos antes dela)
+// ---- cell cache version (used by the span loops) ----
+// With a MAGNIFIED texture (<= 1 texel per pixel) several consecutive pixels fall in the same 2x2 cell (x0,y0). We keep the 4 texels
+// already expanded (ex565) and only reload when the cell changes: the result is IDENTICAL to the uncached filter, but saves PSRAM/internal
+// reads + per-pixel expansions on most pixels. u,v arrive ALREADY with the half-texel offset (-0x8000)
+// applied once at the start of the segment (integer arithmetic: u += du is linear, so adding before or after gives the same value).
+// The cell depends only on the RAW (x0,y0) (wrap/clamp are applied on read), so the same TexCell can carry across the segments of a
+// span (see fillSpan): if the next segment's start point falls in the same or a neighboring cell, nothing is reloaded.
+// (struct TexCell is defined at the top of the file, with the R3D types: Arduino generates prototypes before it)
 
-// carga completa da célula (x0,y0)
+// full load of cell (x0,y0)
 template<bool REP>
 FORCE_INLINE void cellLoad(const uint16_t* __restrict tex, int x0, int y0, int tw, int tws, int tpr, int twm, int thm, TexCell& c) {
   c.cx0 = texColAt<REP>(x0, twm);               c.cx1 = texColAt<REP>(x0 + 1, twm);
@@ -4701,10 +4760,10 @@ FORCE_INLINE void cellLoad(const uint16_t* __restrict tex, int x0, int y0, int t
   c.x0 = x0; c.y0 = y0;
 }
 
-// Move a célula p/ (x0,y0). Textura ampliada anda <= 1 texel/pixel: cada eixo muda no máximo 1 por pixel. Cada eixo é tratado
-// SEPARADO (o diagonal, que é comum com UV girado, vira "um passo em x + um passo em y" em vez de recarga completa): a célula
-// nova reaproveita os texels já expandidos e só calcula/lê/expande o que é novo. (célula inicial = sentinela 0x7FFFFFFF e saltos
-// maiores que 1, ex.: Render3D_SetFilter com maxStep > 1, caem na recarga completa)
+// Moves the cell to (x0,y0). A magnified texture advances <= 1 texel/pixel: each axis changes by at most 1 per pixel. Each axis is handled
+// SEPARATELY (the diagonal, common with rotated UVs, becomes "one step in x + one step in y" instead of a full reload): the new
+// cell reuses the already expanded texels and only computes/reads/expands what is new. (initial cell = sentinel 0x7FFFFFFF, and jumps
+// larger than 1, e.g. Render3D_SetFilter with maxStep > 1, fall into a full reload)
 template<bool REP>
 FORCE_INLINE void cellMove(const uint16_t* __restrict tex, int x0, int y0, int tw, int tws, int tpr, int twm, int thm, TexCell& c) {
   const uint32_t dx = (uint32_t)x0 - (uint32_t)c.x0, dy = (uint32_t)y0 - (uint32_t)c.y0;
@@ -4740,25 +4799,25 @@ FORCE_INLINE uint16_t texel3c(const uint16_t* __restrict tex, int32_t u, int32_t
   const uint32_t fu = ((uint32_t)u >> 11) & 31u, fv = ((uint32_t)v >> 11) & 31u;
   const uint32_t s = fu + fv;
   uint32_t sum;
-  if (s < 32u) sum = c.e00 * (32u - s)  + c.e10 * fu          + c.e01 * fv;           // triângulo superior-esquerdo
-  else         sum = c.e11 * (s - 32u)  + c.e01 * (32u - fu)  + c.e10 * (32u - fv);   // triângulo inferior-direito
+  if (s < 32u) sum = c.e00 * (32u - s)  + c.e10 * fu          + c.e01 * fv;           // top-left triangle
+  else         sum = c.e11 * (s - 32u)  + c.e01 * (32u - fu)  + c.e10 * (32u - fv);   // bottom-right triangle
   return fxPack(sum);
 }
 
 #if TEX_BAKE_ON
-// ---- BAKE do filtro ----
-// Gera a textura pré-filtrada: (tw<<bs) x (th<<bs) texels, cada um = resultado do bilinear de 3 pontos (texel3c, o MESMO código do filtro em
-// tempo real) amostrado no CENTRO da sub-célula. Texel baixado X cobre u em [X/K, (X+1)/K) (K = 1<<bs), centro u_c = (X + 0.5)/K, e o filtro
-// usa u_c - 0.5 (centro do texel, como no N64) = N/(2K) com N = 2X+1-K. Em ponto fixo 16.16: u = N * 2^(15-bs) (exato p/ bs <= 4), então
-// x0 = N >> (bs+1) e fu (5 bits) saem direto de texel3c. Wrap (REPEAT) / clamp seguem o modo da textura, então as bordas ficam certas.
-// Em tempo real basta amostrar por PONTO em (u >> (16-bs), v >> (16-bs)): ver fillSpan.
+// ---- filter BAKE ----
+// Generates the pre-filtered texture: (tw<<bs) x (th<<bs) texels, each = result of the 3-point bilinear (texel3c, the SAME code as the
+// real-time filter) sampled at the sub-cell CENTER. Baked texel X covers u in [X/K, (X+1)/K) (K = 1<<bs), center u_c = (X + 0.5)/K, and the filter
+// uses u_c - 0.5 (texel center, as on the N64) = N/(2K) with N = 2X+1-K. In 16.16 fixed point: u = N * 2^(15-bs) (exact for bs <= 4), so
+// x0 = N >> (bs+1) and fu (5 bits) come straight out of texel3c. Wrap (REPEAT) / clamp follow the texture mode, so the edges come out right.
+// At run time it is enough to POINT sample at (u >> (16-bs), v >> (16-bs)): see fillSpan.
 template<bool REP>
 static uint16_t* bakeTex(const uint16_t* tex, int tw, int th, int bs) {
   const int ftw = tw << bs, fth = th << bs;
   const size_t bytes = texBytes(ftw, fth);
   uint16_t* out = (uint16_t*)heap_caps_aligned_alloc(32, bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   if (!out) return nullptr;
-  memset(out, 0, bytes);                                   // preenchimento dos blocos 4x4 (nunca lido)
+  memset(out, 0, bytes);                                   // 4x4 block padding (never read)
   const int twm = tw - 1, thm = th - 1;
   const int tws = REP ? __builtin_ctz((unsigned)tw) : 0, tpr = (tw + 3) >> 2;
   const int ftws = REP ? tws + bs : 0, ftpr = (ftw + 3) >> 2;
@@ -4769,7 +4828,7 @@ static uint16_t* bakeTex(const uint16_t* tex, int tw, int th, int bs) {
     const int ro = texRowOff(Y, ftw, ftws, ftpr, REP);
     for (int X = 0; X < ftw; ++X) {
       const int32_t u = (int32_t)(2 * X + 1 - K) * unit;
-      out[ro + texColOff(X)] = texel3c<REP>(tex, u, v, tw, tws, tpr, twm, thm, cell);   // a célula 2x2 é reaproveitada entre sub-texels vizinhos
+      out[ro + texColOff(X)] = texel3c<REP>(tex, u, v, tw, tws, tpr, twm, thm, cell);   // the 2x2 cell is reused between neighboring sub-texels
     }
   }
   return out;
@@ -4780,19 +4839,19 @@ static uint16_t* bakeFilteredTexture(const uint16_t* tex, int tw, int th, bool r
 #endif
 
 #ifndef BAKED_SAMPLE_CACHE
-#define BAKED_SAMPLE_CACHE 0  // fast path: index direto, sem branches de cache por pixel
+#define BAKED_SAMPLE_CACHE 0  // fast path: direct index, no per-pixel cache branches
 #endif
 
-// ---- leitura da textura pré-filtrada: um trecho de n pixels (u,v lineares em 16.16 TEXELS ORIGINAIS, du/dv por pixel) ----
-// Por pixel: 1 teste de z + 1 índice + 1 leitura. O que foi tirado do laço quente:
-//  - REPEAT (pot): wrap por máscara e índice do bloco 4x4 só com shifts/ANDs (sem multiplicação: largura em blocos = potência de 2);
-//  - clamp: os extremos do trecho são testados UMA vez; u,v são lineares, então se os 2 extremos cabem na textura todos os pixels cabem
-//    e o laço roda SEM clamp (só trechos que cruzam a borda pagam os 4 comparadores por pixel).
+// ---- reading the pre-filtered texture: a segment of n pixels (u,v linear in 16.16 ORIGINAL TEXELS, du/dv per pixel) ----
+// Per pixel: 1 z test + 1 index + 1 read. What was removed from the hot loop:
+//  - REPEAT (pot): mask wrap and 4x4 block index with only shifts/ANDs (no multiplication: width in blocks = power of 2);
+//  - clamp: the segment ends are tested ONCE; u,v are linear, so if both ends fit in the texture all pixels fit
+//    and the loop runs WITHOUT clamp (only segments crossing the edge pay the 4 comparisons per pixel).
 template<bool REP>
 FORCE_INLINE int bkIndex(int x, int y, int bkws, int bkpr, int bkw) {
 #if TEX_TILED
   (void)bkw;
-  if (REP) return ((y & ~3) << bkws) + ((y & 3) << 2) + ((x & ~3) << 2) + (x & 3);          // x,y já mascarados; (y>>2)*tpr*16 == (y&~3)<<ws
+  if (REP) return ((y & ~3) << bkws) + ((y & 3) << 2) + ((x & ~3) << 2) + (x & 3);          // x,y already masked; (y>>2)*tpr*16 == (y&~3)<<ws
   return (((y >> 2) * bkpr) << 4) + ((y & 3) << 2) + ((x >> 2) << 4) + (x & 3);
 #else
   (void)bkpr;
@@ -4800,8 +4859,8 @@ FORCE_INLINE int bkIndex(int x, int y, int bkws, int bkpr, int bkw) {
   return y * bkw + x;
 #endif
 }
-// Cacheia a base do tile 4x4: UV muda texel quase todo pixel, mas percorre poucos
-// tiles contíguos. O cache evita recalcular a multiplicação/offset do tile a cada texel.
+// Caches the 4x4 tile base: UV changes texel on almost every pixel, but walks through few
+// contiguous tiles. The cache avoids recomputing the tile multiplication/offset on each texel.
 template<bool REP>
 FORCE_INLINE int bkIndexCached(int x, int y, int bkws, int bkpr, int bkw, int& cacheTileX, int& cacheTileY, int& cacheBase) {
 #if TEX_TILED
@@ -4894,11 +4953,11 @@ FORCE_INLINE void bakedRun(uint16_t* __restrict crow, uint16_t* __restrict zrow,
 #undef R3D_CLAMP_EDGE_PIXEL
 }
 
-// AFF: uw/vw/duw/dvw já vêm em TEXELS (u,v lineares na tela); senão são u/w, v/w (perspectiva).
+// AFF: uw/vw/duw/dvw already come in TEXELS (u,v linear on screen); otherwise they are u/w, v/w (perspective).
 template<bool TEX, bool AFF, bool REP, bool KEY>
 FORCE_INLINE void fillSpan(uint16_t* __restrict crow, uint16_t* __restrict zrow, int xs, int xe,
                      float iw, float diw, float uw, float duw, float vw, float dvw,
-                     const uint16_t* __restrict tex, int tw, int th, float dScale, int fbs)   // fbs: a textura já vem filtrada (tw<<fbs x th<<fbs); 0 = original
+                     const uint16_t* __restrict tex, int tw, int th, float dScale, int fbs)   // fbs: the texture comes already filtered (tw<<fbs x th<<fbs); 0 = original
 {
   const float zf = dScale * (float)(1 << ZFRAC);
   int32_t z = (int32_t)(iw * zf);
@@ -4925,17 +4984,17 @@ FORCE_INLINE void fillSpan(uint16_t* __restrict crow, uint16_t* __restrict zrow,
 
   const int twm = tw - 1, thm = th - 1;
   const int tws = REP ? __builtin_ctz((unsigned)tw) : 0;
-  const int tpr = (tw + 3) >> 2;          // largura em blocos 4x4 (só usada com TEX_TILED)
+  const int tpr = (tw + 3) >> 2;          // width in 4x4 blocks (only used with TEX_TILED)
   (void)twm; (void)thm; (void)tpr; (void)fbs;
 
   if (AFF) {
     int32_t u = (int32_t)(uw * 65536.0f), v = (int32_t)(vw * 65536.0f);
     const int32_t du = (int32_t)(duw * 65536.0f), dv = (int32_t)(dvw * 65536.0f);
-    if (!KEY) {   // textura (já filtrada pelo bake): amostragem por ponto, sem nenhum cálculo de filtro
+    if (!KEY) {   // texture (already filtered by the bake): point sampling, no filter computation
       bakedRun<REP>(crow, zrow, xs, xe - xs + 1, z, dz, u, v, du, dv, tex, tw, th, tws, fbs);
       return;
     }
-    for (int x = xs; x <= xe; ++x) {   // color-key: textura original (nunca filtrada)
+    for (int x = xs; x <= xe; ++x) {   // color key: original texture (never filtered)
       if ((uint16_t)(z >> ZFRAC) >= zrow[x]) {
         const uint16_t c = texel<REP>(tex, u >> 16, v >> 16, tw, tws, tpr, twm, thm);
         if (c != 0) { crow[x] = c; zrow[x] = (uint16_t)(z >> ZFRAC); }
@@ -4947,24 +5006,24 @@ FORCE_INLINE void fillSpan(uint16_t* __restrict crow, uint16_t* __restrict zrow,
 
   const float ftw = (float)tw, fth = (float)th;
   const float ftwi = REP ? pow2Inv(tw) : 0.0f, fthi = REP ? pow2Inv(th) : 0.0f;
-  // ponto exato (u,v) no 1º pixel; depois cada trecho termina num ponto exato que vira o início do próximo
+  // exact (u,v) point at the 1st pixel; then each segment ends at an exact point that becomes the start of the next
   float rw = rcpf(iw > 1e-7f ? iw : 1e-7f);
   float ucR = uw * rw, vcR = vw * rw;
   int x = xs;
   while (x <= xe) {
-    // trecho adaptativo: se 1/w muda menos de ~6% em SPAN_FAR pixels, interpolar u,v linearmente é quase exato
+    // adaptive segment: if 1/w changes less than ~6% over SPAN_FAR pixels, linearly interpolating u,v is nearly exact
     int n = xe - x + 1;
-    // Aceita variação moderadamente maior de 1/w no span longo. A UV é corrigida
-    // nos endpoints e interpolada em ponto fixo no interior; isto reduz rcpf/setup.
+    // Accepts a moderately larger 1/w variation on the long span. UV is corrected
+    // at the endpoints and interpolated in fixed point inside; this reduces rcpf/setup.
     const int lim = (fabsf(diw) * (float)SPAN_FAR < 0.08f * iw) ? SPAN_FAR : SPAN_N;
     int steps;
-    if (n <= lim) steps = n - 1;        // último trecho: termina no ÚLTIMO pixel (sempre dentro do triângulo)
-    else { n = lim; steps = lim; }      // intermediário: termina no 1º pixel do próximo trecho
+    if (n <= lim) steps = n - 1;        // last segment: ends at the LAST pixel (always inside the triangle)
+    else { n = lim; steps = lim; }      // intermediate: ends at the 1st pixel of the next segment
     const float iwE = iw + diw * (float)steps;
     rw = rcpf(iwE > 1e-7f ? iwE : 1e-7f);
     const float unR = (uw + duw * (float)steps) * rw, vnR = (vw + dvw * (float)steps) * rw;
     float uc = ucR, vc = vcR, un = unR, vn = vnR;
-    if (REP) {   // traz as coordenadas p/ perto da origem: o ponto fixo 16.16 não estoura
+    if (REP) {   // brings the coordinates near the origin: 16.16 fixed point doesn't overflow
       const float fu = floorFast(uc * ftwi) * ftw, fv = floorFast(vc * fthi) * fth;
       uc -= fu; un -= fu; vc -= fv; vn -= fv;
     }
@@ -4985,16 +5044,16 @@ FORCE_INLINE void fillSpan(uint16_t* __restrict crow, uint16_t* __restrict zrow,
         z += dz; u += du; v += dv;
       }
     }
-    iw = iwE; uw += duw * (float)n; vw += dvw * (float)n;   // (só usados se houver próximo trecho, onde steps == n)
+    iw = iwE; uw += duw * (float)n; vw += dvw * (float)n;   // (only used if there is a next segment, where steps == n)
     ucR = unR; vcR = vnR;
   }
 }
 
-// Constantes do triângulo (iguais em todas as linhas) ficam numa struct na pilha do rasterTri: a chamada por linha
-// passa só 6 argumentos (Xtensa: a2..a7), em vez de 14 com 8 deles empilhados e relidos. xs/xe vão empacotados.
-struct SpanTri { float diw, duw, dvw, dScale; const uint16_t* tex; int tw, th; uintptr_t zd; int fbs; };   // zd = depth - color (bytes, com wrap)
+// Triangle constants (same on all rows) live in a struct on rasterTri's stack: the per-row call
+// passes only 6 arguments (Xtensa: a2..a7), instead of 14 with 8 of them pushed and reread. xs/xe are packed.
+struct SpanTri { float diw, duw, dvw, dScale; const uint16_t* tex; int tw, th; uintptr_t zd; int fbs; };   // zd = depth - color (bytes, with wrap)
 typedef void (*SpanFn)(uint16_t* crow, int xsxe, float iw, float uw, float vw, const SpanTri* t);
-// índice: bit3 TEX | bit2 AFIM | bit1 REPEAT | bit0 KEY
+// index: bit3 TEX | bit2 AFFINE | bit1 REPEAT | bit0 KEY
 #define SPAN_THUNK(F)                                                                                        \
   static void HOT spanThunk##F(uint16_t* c, int xx, float iw, float uw, float vw, const SpanTri* t)          \
   { fillSpan<((F)&8)!=0,((F)&4)!=0,((F)&2)!=0,((F)&1)!=0>(c, (uint16_t*)((uintptr_t)c + t->zd),  \
@@ -5002,14 +5061,14 @@ typedef void (*SpanFn)(uint16_t* crow, int xsxe, float iw, float uw, float vw, c
 SPAN_THUNK(0)  SPAN_THUNK(8)  SPAN_THUNK(9)  SPAN_THUNK(10) SPAN_THUNK(11)
 SPAN_THUNK(12) SPAN_THUNK(13) SPAN_THUNK(14) SPAN_THUNK(15)
 
-// sem textura (bit3 = 0) AFIM/REPEAT/KEY são ignorados e rasterTri só gera fi == 0: as entradas 1..7 reaproveitam a variante 0
-// índice: bit3 TEX | bit2 AFIM | bit1 REPEAT | bit0 KEY.  (o filtro já está na própria textura: ver bake no load)
+// without texture (bit3 = 0) AFFINE/REPEAT/KEY are ignored and rasterTri only produces fi == 0: entries 1..7 reuse variant 0
+// index: bit3 TEX | bit2 AFFINE | bit1 REPEAT | bit0 KEY.  (the filter is already in the texture itself: see bake on load)
 static const SpanFn SPAN_FNS[16] = {
   spanThunk0,  spanThunk0,  spanThunk0,  spanThunk0,  spanThunk0,  spanThunk0,  spanThunk0,  spanThunk0,
   spanThunk8,  spanThunk9,  spanThunk10, spanThunk11, spanThunk12, spanThunk13, spanThunk14, spanThunk15
 };
 
-// fi: bit3 TEX | bit1 REPEAT | bit0 KEY  (o bit2 AFIM é decidido aqui, por triângulo)
+// fi: bit3 TEX | bit1 REPEAT | bit0 KEY  (bit2 AFFINE is decided here, per triangle)
 static void HOT rasterTri(const Target &T, int fi, int cull, const uint16_t* tdata, int tw, int th,
                       int fbs, const SV &a, const SV &b, const SV &c, float areaHint, bool areaValid)
 {
@@ -5022,19 +5081,19 @@ static void HOT rasterTri(const Target &T, int fi, int cull, const uint16_t* tda
   float miny = y0 < y1 ? y0 : y1; if (y2 < miny) miny = y2;
   float maxy = y0 > y1 ? y0 : y1; if (y2 > maxy) maxy = y2;
   if (maxx < 0.0f || minx >= fW || maxy < (float)T.y0 || miny >= (float)T.y1) return;
-  // Sem nenhum centro de pixel dentro da caixa (em x ou em y) => nenhum span: mesmo critério (ceil(v-0.5)) dos laços abaixo,
-  // então o resultado é idêntico, mas triângulos sub-pixel (comuns a 240x160) saem antes da área, da ordenação e dos gradientes.
+  // No pixel center inside the box (in x or in y) => no span: same criterion (ceil(v-0.5)) as the loops below,
+  // so the result is identical, but sub-pixel triangles (common at 240x160) exit before the area, sorting and gradients.
   if (ceilToInt(maxy - 0.5f) <= ceilToInt(miny - 0.5f) || ceilToInt(maxx - 0.5f) <= ceilToInt(minx - 0.5f)) return;
 
   const float ax = x1 - x0, ay = y1 - y0, bx = x2 - x0, by = y2 - y0;
-  // Reutiliza a área calculada no draw para backface culling; triângulos clipped
-  // usam vértices novos e calculam a área aqui.
+  // Reuses the area computed in draw for backface culling; clipped triangles
+  // use new vertices and compute the area here.
   const float area = areaValid ? areaHint : (ax*by - bx*ay);
   if (area > -1e-3f && area < 1e-3f) return;
   if (cull == CULL_POS_AREA && area > 0.0f) return;
   if (cull == CULL_NEG_AREA && area < 0.0f) return;
-  // Ordena os vértices por y e acha as linhas cobertas ANTES de montar os gradientes:
-  // triângulos que não cobrem nenhum centro de pixel (muito comum a 240x160) saem aqui, baratos.
+  // Sorts the vertices by y and finds the covered rows BEFORE building the gradients:
+  // triangles covering no pixel center (very common at 240x160) exit here, cheaply.
   float xt=x0, yt=y0, xm=x1, ym=y1, xb=x2, yb=y2;
   if (yt > ym) { std::swap(xt,xm); std::swap(yt,ym); }
   if (ym > yb) { std::swap(xm,xb); std::swap(ym,yb); }
@@ -5042,19 +5101,19 @@ static void HOT rasterTri(const Target &T, int fi, int cull, const uint16_t* tda
 
   int yStart = ceilToInt(yt - 0.5f);
   int yEnd   = ceilToInt(yb - 0.5f) - 1;
-  const int nRows = yEnd - yStart + 1;          // linhas do triângulo INTEIRO (independe da faixa => mesma decisão em toda faixa)
+  const int nRows = yEnd - yStart + 1;          // rows of the WHOLE triangle (independent of the band => same decision in every band)
   if (yStart < T.y0) yStart = T.y0;
   if (yEnd > T.y1 - 1) yEnd = T.y1 - 1;
   if (yEnd < yStart) return;
 
   const float invA = rcpf3(area);
-  // Coeficientes geométricos compartilhados: em vez de repetir (delta*edge
-  // +/- delta*edge)*invA para cada atributo, incorpora o inverso da área uma
-  // vez nos quatro coeficientes e usa duas MUL + ADD por gradiente.
+  // Shared geometric coefficients: instead of repeating (delta*edge
+  // +/- delta*edge)*invA for each attribute, folds the inverse area once
+  // into the four coefficients and uses two MUL + ADD per gradient.
   const float gx1 = by * invA, gx2 = -ay * invA;
   const float gy1 = -bx * invA, gy2 = ax * invA;
 
-  // a.iw/b.iw/c.iw = 1/w já calculado na projeção
+  // a.iw/b.iw/c.iw = 1/w already computed in projection
   const float i0 = a.iw, i1 = b.iw, i2 = c.iw;
   const float di1 = i1 - i0, di2 = i2 - i0;
   const float diwdx = di1*gx1 + di2*gx2, diwdy = di1*gy1 + di2*gy2;
@@ -5063,9 +5122,9 @@ static void HOT rasterTri(const Target &T, int fi, int cull, const uint16_t* tda
   if (fi & 8) {
     const float su = (float)tw, sv = (float)th;
     bool aff = false;
-    if (AFFINE_TOL > 0.0f && nRows >= 3) {   // (constante: ramo removido se AFFINE_TOL=0) triângulo de 1-2 linhas não paga o teste
-      // Se 1/w quase não varia no triângulo, u,v são (quase) lineares na tela: o erro da versão afim é
-      // ≈ (extensão da textura em texels) * (variação relativa de 1/w) / 4. Limitamos isso a AFFINE_TOL/4 texel.
+    if (AFFINE_TOL > 0.0f && nRows >= 3) {   // (constant: branch removed if AFFINE_TOL=0) a 1-2 row triangle doesn't pay for the test
+      // If 1/w barely varies over the triangle, u,v are (almost) linear on screen: the affine version's error is
+      // ≈ (texture extent in texels) * (relative 1/w variation) / 4. We limit this to AFFINE_TOL/4 texel.
       const float U0 = a.u * su, V0 = a.v * sv, U1 = b.u * su, V1 = b.v * sv, U2 = c.u * su, V2 = c.v * sv;
       const float imin = min3f(i0, i1, i2), imax = max3f(i0, i1, i2);
       const float eu = max3f(fabsf(U1-U0), fabsf(U2-U0), fabsf(U2-U1));
@@ -5074,10 +5133,10 @@ static void HOT rasterTri(const Target &T, int fi, int cull, const uint16_t* tda
       if ((imax - imin) * ext <= AFFINE_TOL * imin && ext < 8000.0f) {
         float oU = 0.0f, oV = 0.0f;
         bool ok = true;
-        if (fi & 2) {     // REPEAT (tw,th potências de 2): move o triângulo p/ perto da origem; o wrap é por máscara
+        if (fi & 2) {     // REPEAT (tw,th powers of 2): moves the triangle near the origin; wrapping is by mask
           oU = floorFast(min3f(U0, U1, U2) * pow2Inv(tw)) * su;
           oV = floorFast(min3f(V0, V1, V2) * pow2Inv(th)) * sv;
-        } else {          // CLAMP: coordenadas absolutas precisam caber no ponto fixo 16.16
+        } else {          // CLAMP: absolute coordinates must fit in 16.16 fixed point
           ok = max3f(fabsf(U0), fabsf(U1), fabsf(U2)) < 30000.0f && max3f(fabsf(V0), fabsf(V1), fabsf(V2)) < 30000.0f;
         }
         if (ok) {
@@ -5110,21 +5169,21 @@ static void HOT rasterTri(const Target &T, int fi, int cull, const uint16_t* tda
   st.tex = tdata; st.tw = tw; st.th = th; st.fbs = fbs;
   st.zd = (uintptr_t)T.depth - (uintptr_t)T.color;
 
-  // Hi-Z por linha: apara as pontas do span que caem em tiles onde TODO pixel já é mais perto que o triângulo
+  // per-row Hi-Z: trims the span ends that fall in tiles where EVERY pixel is already closer than the triangle
   HiZ* const hz = (T.hz && gOpt.hizSpan && T.hz->valid) ? T.hz : nullptr;
 
-  // Edge stepping: calcula as posições iniciais uma única vez e avança por soma
-  // a cada scanline. Evita multiplicações float repetidas por linha.
+  // Edge stepping: computes the starting positions only once and advances by addition
+  // on each scanline. Avoids repeated float multiplications per row.
   float yc = (float)yStart + 0.5f;
   const float fyStart = yc - y0;
   float xLong = xt + slopeL * (yc - yt);
   float xTopMid = xt + slopeTM * (yc - yt);
   float xMidBot = xm + slopeMB * (yc - ym);
 
-  // Bases dos atributos no eixo Y, avaliadas em x=x0 e no centro da primeira
-  // scanline. Dentro do loop, avançam por soma; cada span só aplica o delta-X.
-  // Isso elimina duwdy*fy/dvwdy*fy/diwdy*fy de cada chamada de span (inclusive
-  // os sub-spans criados pelo Hi-Z), sem mudar a interpolação linear.
+  // Attribute bases on the Y axis, evaluated at x=x0 and at the center of the first
+  // scanline. Inside the loop they advance by addition; each span only applies delta-X.
+  // This removes duwdy*fy/dvwdy*fy/diwdy*fy from every span call (including
+  // the sub-spans created by Hi-Z), without changing the linear interpolation.
   float rowIw = i0 + diwdy * fyStart;
   float rowUw = uw0 + duwdy * fyStart;
   float rowVw = vw0 + dvwdy * fyStart;
@@ -5143,7 +5202,7 @@ static void HOT rasterTri(const Target &T, int fi, int cull, const uint16_t* tda
     if (xe < xs) continue;
 
     if (hz) {
-      // 1/w é linear na linha: o máximo do z do span está numa das pontas
+      // 1/w is linear along the row: the span's maximum z is at one of the ends
       const float iwA = rowIw + diwdx * (((float)xs + 0.5f) - x0);
       const float iwB = iwA + diwdx * (float)(xe - xs);
       const int zt = (int)((iwA > iwB ? iwA : iwB) * T.depthScale) + HIZ_MARGIN;
@@ -5151,11 +5210,11 @@ static void HOT rasterTri(const Target &T, int fi, int cull, const uint16_t* tda
       const int oxs = xs, oxe = xe;
       while (xs <= xe && (int)hrow[xs >> HIZ_SHIFT] > zt) xs = ((xs >> HIZ_SHIFT) + 1) << HIZ_SHIFT;
       while (xe >= xs && (int)hrow[xe >> HIZ_SHIFT] > zt) xe = ((xe >> HIZ_SHIFT) << HIZ_SHIFT) - 1;
-      if (xs != oxs || xe != oxe) hz->hits++;      // o Hi-Z está rendendo: mantém o intervalo de reconstrução curto
+      if (xs != oxs || xe != oxe) hz->hits++;      // Hi-Z is paying off: keep the rebuild interval short
       if (xe < xs) continue;
       if (xe - xs >= HIZ_RUN_MIN) {
-        // span longo: pula também os tiles ocluídos no MEIO (ex.: chão atrás de um personagem). Cada trecho visível vira uma chamada
-        // do preenchedor, que recomeça exato no 1º pixel do trecho (u,v,1/w são lineares na tela).
+        // long span: also skips occluded tiles in the MIDDLE (e.g. floor behind a character). Each visible segment becomes a call
+        // to the filler, which restarts exactly at the segment's 1st pixel (u,v,1/w are linear on screen).
         int x = xs;
         while (x <= xe) {
           if ((int)hrow[x >> HIZ_SHIFT] > zt) { x = ((x >> HIZ_SHIFT) + 1) << HIZ_SHIFT; continue; }
@@ -5182,9 +5241,9 @@ static void HOT rasterTri(const Target &T, int fi, int cull, const uint16_t* tda
   }
 }
 
-// ---- Hi-Z (oclusão por tile) ----
-// Reconstrói o mínimo de z por tile 8x8 das linhas da faixa deste contexto (só lê o z-buffer da PRÓPRIA faixa).
-// Tile que já tem um pixel vazio (0) fica em 0 e pula o resto: no começo do quadro quase tudo é 0 e a varredura é barata.
+// ---- Hi-Z (per-tile occlusion) ----
+// Rebuilds the z minimum per 8x8 tile of this context's band rows (only reads the z-buffer of its OWN band).
+// A tile that already has an empty pixel (0) stays 0 and skips the rest: at frame start almost everything is 0 and the scan is cheap.
 static void HOT hizBuild(const Target& T, HiZ& h) {
   const int W = T.W, tw = h.tw;
   const int trows = ((h.y1 - h.y0) + (1 << HIZ_SHIFT) - 1) >> HIZ_SHIFT;
@@ -5199,7 +5258,7 @@ static void HOT hizBuild(const Target& T, HiZ& h) {
         uint32_t m = o[tx];
         if (!m) continue;
         const int xa = tx << HIZ_SHIFT;
-        if (xa + 8 <= W) {                                   // tile inteiro: 4 leituras de 32 bits (xa múltiplo de 8, W par => alinhado)
+        if (xa + 8 <= W) {                                   // whole tile: 4 32-bit reads (xa multiple of 8, W even => aligned)
           const uint32_t* z32 = (const uint32_t*)(z + xa);
           for (int k = 0; k < 4; ++k) {
             const uint32_t v = z32[k];
@@ -5214,7 +5273,7 @@ static void HOT hizBuild(const Target& T, HiZ& h) {
       }
     }
   }
-  // intervalo adaptativo: se desde a última varredura nada foi ocluído, ela foi trabalho jogado fora => espaça mais; se ocluiu, aperta
+  // adaptive interval: if nothing was occluded since the last scan, it was wasted work => space it out; if it occluded, tighten
   if (h.valid) {
     if (h.hits == 0) { h.refresh += (h.refresh >> 1) + 1; if (h.refresh > HIZ_REFRESH_MAX) h.refresh = HIZ_REFRESH_MAX; }
     else             { h.refresh -= (h.refresh >> 1);     if (h.refresh < HIZ_REFRESH)     h.refresh = HIZ_REFRESH; }
@@ -5224,15 +5283,15 @@ static void HOT hizBuild(const Target& T, HiZ& h) {
   h.valid = true;
 }
 
-// true => TODOS os pixels do retângulo [minx,maxx]x[miny,maxy] já têm z > zmax, ou seja, nada que tenha z <= zmax passa no z-test.
-// zmax = z do ponto mais PERTO do que se quer desenhar (+ HIZ_MARGIN). Retângulo em coordenadas de pixel; ±1 pixel de folga.
+// true => ALL pixels of rectangle [minx,maxx]x[miny,maxy] already have z > zmax, i.e. nothing with z <= zmax passes the z test.
+// zmax = z of the NEAREST point of what is to be drawn (+ HIZ_MARGIN). Rectangle in pixel coordinates; ±1 pixel of slack.
 FORCE_INLINE bool hizHidden(const HiZ& h, int W, float minx, float maxx, float miny, float maxy, int zmax) {
   float x0 = minx - 1.0f, x1 = maxx + 1.0f, y0 = miny - 1.0f, y1 = maxy + 1.0f;
   if (x0 < 0.0f) x0 = 0.0f;
   if (x1 > (float)(W - 1)) x1 = (float)(W - 1);
   if (y0 < (float)h.y0) y0 = (float)h.y0;
   if (y1 > (float)(h.y1 - 1)) y1 = (float)(h.y1 - 1);
-  if (!(x1 >= x0) || !(y1 >= y0)) return false;              // (também pega NaN) fora da tela/faixa: deixa o resto decidir
+  if (!(x1 >= x0) || !(y1 >= y0)) return false;              // (also catches NaN) off screen/band: let the rest decide
   const int tx0 = (int)x0 >> HIZ_SHIFT, tx1 = (int)x1 >> HIZ_SHIFT;
   const int ty0 = ((int)y0 - h.y0) >> HIZ_SHIFT, ty1 = ((int)y1 - h.y0) >> HIZ_SHIFT;
   for (int ty = ty0; ty <= ty1; ++ty) {
@@ -5242,11 +5301,11 @@ FORCE_INLINE bool hizHidden(const HiZ& h, int W, float minx, float maxx, float m
   return true;
 }
 
-// Retângulo de tela e menor w da AABB de um meshlet que está INTEIRO na frente do near (vflag == 2).
-// Linhas X, Y, W do MVP aplicadas ao centro + desvios por eixo; 8 cantos.
+// Screen rectangle and smallest w of the AABB of a meshlet that is ENTIRELY in front of near (vflag == 2).
+// MVP rows X, Y, W applied to the center + per-axis offsets; 8 corners.
 FORCE_INLINE bool boxRect(const float (*M)[4], const float* bcx, const float* bhx, float fW, float fH,
                           float& minx, float& maxx, float& miny, float& maxy, float& wmin) {
-  float bw[3], dx[3][3];          // [linha 0=X,1=Y,2=W] base e desvio por eixo
+  float bw[3], dx[3][3];          // [row 0=X,1=Y,2=W] base and per-axis offset
   const int rows[3] = { 0, 1, 3 };
   for (int r = 0; r < 3; ++r) {
     const float* m = M[rows[r]];
@@ -5271,7 +5330,7 @@ FORCE_INLINE bool boxRect(const float (*M)[4], const float* bcx, const float* bh
   return true;
 }
 
-// ---- construtor de meshlets (roda no load, 2 passadas: 1ª conta, 2ª grava) ----
+// ---- meshlet builder (runs on load, 2 passes: 1st counts, 2nd writes) ----
 static void mbFlush(MeshletBuild& b) {
   if (b.nt == 0) return;
   if (b.ml) {
@@ -5294,9 +5353,9 @@ static void mbFlush(MeshletBuild& b) {
     m.vOff = b.nV; m.tOff = b.nT; m.nv = (uint8_t)b.nu; m.nt = (uint8_t)b.nt;
     m.tex = (int16_t)b.tex; m.flags = b.flags;
 
-    // ---- cone de normais (backface culling em bloco; ver Model::prepare) ----
-    // eixo = média das normais unitárias de face (enrolamento (B-A)x(C-A), o mesmo do rasterizador); corte = sin(ângulo máx.)
-    // medido contra o eixo JÁ quantizado em int8, arredondado p/ cima e com 1% de folga (o teste em prepare usa o eixo quantizado)
+    // ---- normal cone (block backface culling; see Model::prepare) ----
+    // axis = mean of unit face normals (winding (B-A)x(C-A), same as the rasterizer); cutoff = sin(max angle)
+    // measured against the axis ALREADY quantized to int8, rounded up with 1% slack (the test in prepare uses the quantized axis)
     m.ca[0] = m.ca[1] = m.ca[2] = 0; m.cc = 255;
     {
       float nx[ML_MAXT], ny[ML_MAXT], nz[ML_MAXT];
@@ -5308,7 +5367,7 @@ static void mbFlush(MeshletBuild& b) {
         const float fx = p2.x - p0.x, fy = p2.y - p0.y, fz = p2.z - p0.z;
         float cx = ey * fz - ez * fy, cy = ez * fx - ex * fz, cz = ex * fy - ey * fx;
         const float l2 = cx * cx + cy * cy + cz * cz;
-        if (l2 < 1e-20f) continue;                         // degenerado: o rasterizador também descarta
+        if (l2 < 1e-20f) continue;                         // degenerate: the rasterizer discards it too
         const float il = 1.0f / sqrtf(l2);
         cx *= il; cy *= il; cz *= il;
         nx[nn] = cx; ny[nn] = cy; nz[nn] = cz; ++nn;
@@ -5319,11 +5378,11 @@ static void mbFlush(MeshletBuild& b) {
         int q[3] = { (int)lroundf(sx / sl * 127.0f), (int)lroundf(sy / sl * 127.0f), (int)lroundf(sz / sl * 127.0f) };
         const float ql = sqrtf((float)(q[0] * q[0] + q[1] * q[1] + q[2] * q[2]));
         if (ql > 100.0f) {
-          const float ax = q[0] / ql, ay = q[1] / ql, az = q[2] / ql;     // eixo unitário realmente armazenado
+          const float ax = q[0] / ql, ay = q[1] / ql, az = q[2] / ql;     // unit axis actually stored
           float mindp = 1.0f;
           for (int i = 0; i < nn; ++i) { const float d = nx[i] * ax + ny[i] * ay + nz[i] * az; if (d < mindp) mindp = d; }
           if (mindp > 0.1f) {
-            const float cut = sqrtf(fmaxf(0.0f, 1.0f - mindp * mindp)) * 1.01f;   // 1,01: |eixo int8| pode passar de 127 em ~0,8%
+            const float cut = sqrtf(fmaxf(0.0f, 1.0f - mindp * mindp)) * 1.01f;   // 1.01: |int8 axis| can exceed 127 by ~0.8%
             const int cq = (int)ceilf(cut * 255.0f);
             if (cq < 255) { m.ca[0] = (int8_t)q[0]; m.ca[1] = (int8_t)q[1]; m.ca[2] = (int8_t)q[2]; m.cc = (uint8_t)cq; }
           }
@@ -5360,15 +5419,15 @@ static void mbRun(MeshletBuild& b, const RzMesh* rm, uint32_t meshCount) {
       }
       ++b.nt;
     }
-    mbFlush(b);     // um meshlet nunca mistura sub-malhas (textura/flags próprios)
+    mbFlush(b);     // a meshlet never mixes sub-meshes (own texture/flags)
   }
 }
 
-// tenta mover um bloco da PSRAM p/ internal RAM (só se sobrar PROMOTE_RESERVE depois). Devolve o ponteiro novo (ou o antigo).
+// tries to move a block from PSRAM to internal RAM (only if PROMOTE_RESERVE remains afterwards). Returns the new pointer (or the old one).
 static void* moveInternal(void* p, size_t bytes) {
   if (!p || !bytes) return p;
 #if MODEL_FORCE_PSRAM
-  return p;   // dados de modelo ficam sempre na PSRAM
+  return p;   // model data always stays in PSRAM
 #endif
   if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) <= bytes + PROMOTE_RESERVE) return p;
   void* q = heap_caps_malloc(bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
@@ -5388,52 +5447,52 @@ struct Model {
   TexData* texs;
   int texCount;
   int cull;
-  bool filtering = true;   // false => textura deste modelo/instância é amostrada por ponto (sem efeito se TEX_FILTER = 0)
-  uint16_t* order;         // meshlets frente -> trás (persistente: insertion sort quase O(n) entre quadros)
-  float* skey;             // profundidade de cada meshlet neste quadro
-  uint8_t* vflag;          // por meshlet, neste quadro: 0 = fora do frustum, 1 = dentro, 2 = dentro e todo na frente do near
-  uint16_t* vis;           // meshlets visíveis no frustum, na ordem de desenho; bit15 = "inteiro na frente do near"
+  bool filtering = true;   // false => this model/instance's texture is point sampled (no effect if TEX_FILTER = 0)
+  uint16_t* order;         // meshlets front -> back (persistent: insertion sort nearly O(n) across frames)
+  float* skey;             // depth of each meshlet in this frame
+  uint8_t* vflag;          // per meshlet, this frame: 0 = outside the frustum, 1 = inside, 2 = inside and entirely in front of near
+  uint16_t* vis;           // meshlets visible in the frustum, in draw order; bit15 = "entirely in front of near"
   int visCount;
-  float bc[3] = {0, 0, 0}, bh[3] = {0, 0, 0};   // AABB do modelo inteiro (centro / meia-extensão), união das AABBs dos meshlets
-  bool boundsDirty = true;                      // recalcular bc/bh (load, e a cada pose nova em modelos skinned)
-  Model* baseOf = nullptr;                      // instância => modelo-base (a configuração de faces é do MODELO, vale pra todas as instâncias)
-  bool singleSided = MODEL_SINGLE_SIDED_DEFAULT != 0;   // true => ignora RZM_DOUBLE dos meshlets (só o modelo-base guarda o valor)
+  float bc[3] = {0, 0, 0}, bh[3] = {0, 0, 0};   // AABB of the whole model (center / half-extent), union of the meshlet AABBs
+  bool boundsDirty = true;                      // recompute bc/bh (load, and on each new pose for skinned models)
+  Model* baseOf = nullptr;                      // instance => base model (the face configuration belongs to the MODEL, applies to all instances)
+  bool singleSided = MODEL_SINGLE_SIDED_DEFAULT != 0;   // true => ignores the meshlets' RZM_DOUBLE (only the base model stores the value)
   bool ignoreDouble() const { return baseOf ? baseOf->singleSided : singleSided; }
 
-  // ---- skinning / animação (só usados se o .rzobj for v4 com esqueleto) ----
-  Vtx*      vdraw = nullptr;     // vértices que o draw() lê: vpool (modelo estático) ou vskin (skinned)
-  Vtx*      vskin = nullptr;     // cópia do vpool; as POSIÇÕES são recalculadas quando a pose muda (u,v ficam)
-  uint8_t*  vsk   = nullptr;     // por vértice do vpool: 4 índices de osso + 4 pesos (u8, somam 255; peso[0]==0 => estático)
-  int       poolV = 0;           // nº de vértices do vpool
+  // ---- skinning / animation (only used if the .rzobj is v4 with a skeleton) ----
+  Vtx*      vdraw = nullptr;     // vertices that draw() reads: vpool (static model) or vskin (skinned)
+  Vtx*      vskin = nullptr;     // copy of vpool; POSITIONS are recomputed when the pose changes (u,v stay)
+  uint8_t*  vsk   = nullptr;     // per vpool vertex: 4 bone indices + 4 weights (u8, sum to 255; weight[0]==0 => static)
+  int       poolV = 0;           // number of vpool vertices
   SkBone*   bones = nullptr;
   int       boneCount = 0;
-  float     rootM[12];           // matriz do pai das raízes do esqueleto (3x4)
+  float     rootM[12];           // parent matrix of the skeleton roots (3x4)
   AnimClip* clips = nullptr;
   int       clipCount = 0;
   AKey*     keyPool = nullptr;
-  float*    animMem = nullptr;   // bloco único: cur | from | out (10 floats por osso: t[3] q[4] s[3]) | pose (12 floats por osso)
-  float*    cur = nullptr;       // TRS locais amostrados do clipe atual
-  float*    from = nullptr;      // TRS locais exibidos quando o crossfade começou
-  float*    out = nullptr;       // TRS locais exibidos (resultado do crossfade)
-  float*    pose = nullptr;      // matrizes de skin por osso: mundo * invBind
-  SkMl*     skm = nullptr;       // por meshlet: caixa de bind / rígido / caixas por osso (COMPARTILHADO com as instâncias)
-  SkBox*    skBoxes = nullptr;   // pool das caixas por osso dos meshlets mistos (compartilhado)
-  uint32_t* mlVer = nullptr;     // por meshlet (POR INSTÂNCIA): versão da pose com que vskin foi calculado; != poseVer => vskin velho
-  uint32_t  poseVer = 1;         // sobe a cada pose nova (applyPose)
-  int       skinPending = 0;     // meshlets visíveis neste quadro com vskin velho (prepare); 0 => nenhum trabalho de skinning
+  float*    animMem = nullptr;   // single block: cur | from | out (10 floats per bone: t[3] q[4] s[3]) | pose (12 floats per bone)
+  float*    cur = nullptr;       // local TRS sampled from the current clip
+  float*    from = nullptr;      // local TRS displayed when the crossfade started
+  float*    out = nullptr;       // displayed local TRS (crossfade result)
+  float*    pose = nullptr;      // per-bone skin matrices: world * invBind
+  SkMl*     skm = nullptr;       // per meshlet: bind box / rigid / per-bone boxes (SHARED with instances)
+  SkBox*    skBoxes = nullptr;   // pool of per-bone boxes of the mixed meshlets (shared)
+  uint32_t* mlVer = nullptr;     // per meshlet (PER INSTANCE): pose version vskin was computed with; != poseVer => stale vskin
+  uint32_t  poseVer = 1;         // increments on each new pose (applyPose)
+  int       skinPending = 0;     // meshlets visible this frame with stale vskin (prepare); 0 => no skinning work
   int       animClip = -1;
   float     animT = 0.0f, animSpeed = 1.0f;
   bool      animLoop = true, animPlay = false, blending = false;
-  bool      poseDirty = false;   // updateAnim adiou a pose enquanto a instância estava escondida (isVisible = false)
+  bool      poseDirty = false;   // updateAnim postponed the pose while the instance was hidden (isVisible = false)
   float     blendT = 0.0f, blendDur = 0.0f;
 
-  // ---- instâncias ----
-  // Uma instância é um Model "clone": compartilha (somente leitura) vértices, triângulos, texturas, esqueleto e clipes
-  // com o modelo original e tem só o que muda por instância: transformação, estado de animação, vértices skinned,
-  // AABBs dos meshlets (cópia própria se skinned) e as listas de visibilidade/ordem.
+  // ---- instances ----
+  // An instance is a "clone" Model: it shares (read-only) vertices, triangles, textures, skeleton and clips
+  // with the original model and has only what changes per instance: transform, animation state, skinned vertices,
+  // meshlet AABBs (own copy if skinned) and the visibility/order lists.
   bool isClone = false;
-  bool ownMl   = false;          // ml é cópia própria (modelo skinned) e deve ser liberado
-  bool isVisible = true;         // false => o draw() ignora este modelo/instância
+  bool ownMl   = false;          // ml is an own copy (skinned model) and must be freed
+  bool isVisible = true;         // false => draw() ignores this model/instance
 
   Vec3 position;
   Vec3 rotation;
@@ -5449,13 +5508,13 @@ struct Model {
 
   bool loaded() const { return ml != nullptr; }
 
-  // Libera TUDO que o modelo ocupa (meshlets, vértices, triângulos, ordem, texturas) e o deixa inerte:
-  // prepare()/draw() viram no-op, então dá pra chamar de novo load/unload quando quiser.
-  // SEGURANÇA: só chame fora de um quadro em andamento (ex.: no loop(), antes de renderScene, ou dentro
-  // do próprio loop depois do xQueueReceive) — os 2 núcleos leem esses buffers durante o render.
+  // Frees EVERYTHING the model occupies (meshlets, vertices, triangles, order, textures) and leaves it inert:
+  // prepare()/draw() become no-ops, so load/unload can be called again whenever you want.
+  // SAFETY: only call outside a frame in progress (e.g. in loop(), before renderScene, or inside
+  // loop itself after xQueueReceive) — both cores read these buffers during the render.
   void unload() {
     if (isClone) { unloadClone(); return; }
-    visCount = 0;                      // 1º: qualquer draw/prepare passa a sair cedo
+    visCount = 0;                      // 1st: any draw/prepare now exits early
     mlCount = 0;
     boundsDirty = true;
     if (texs) {
@@ -5474,7 +5533,7 @@ struct Model {
     order = nullptr; skey = nullptr; vis = nullptr; vflag = nullptr;
     vertCount = 0; triCount = 0;
 
-    // skinning / animação
+    // skinning / animation
     animPlay = false; blending = false; animClip = -1; animT = 0.0f;
     if (vskin)   heap_caps_free(vskin);
     if (vsk)     heap_caps_free(vsk);
@@ -5491,7 +5550,7 @@ struct Model {
     animMem = nullptr; cur = from = out = pose = nullptr;
   }
 
-  // Libera só o que pertence à instância; os dados compartilhados continuam com o modelo original.
+  // Frees only what belongs to the instance; shared data stays with the original model.
   void unloadClone() {
     visCount = 0;
     mlCount = 0;
@@ -5516,8 +5575,8 @@ struct Model {
     baseOf = nullptr;
   }
 
-  // Vira uma instância do modelo `s` (que precisa estar carregado e não ser ele mesmo uma instância).
-  // Só aloca o estado por instância. Chame promoteFrameData() depois pra mover os arrays pequenos pra internal RAM.
+  // Becomes an instance of model `s` (which must be loaded and not be an instance itself).
+  // Only allocates the per-instance state. Call promoteFrameData() afterwards to move the small arrays to internal RAM.
   bool cloneFrom(const Model& s) {
     if (!s.loaded() || s.isClone) return false;
     isClone = true;
@@ -5534,17 +5593,17 @@ struct Model {
 
     const size_t n = (size_t)mlCount;
     if (s.vskin) {
-      // skinned: AABBs dos meshlets e vértices mudam com a pose => cópia própria
+      // skinned: meshlet AABBs and vertices change with the pose => own copy
       ml = (Meshlet*)allocFast(sizeof(Meshlet) * n, "meshlets (inst)", false);
       if (!ml) { unloadClone(); return false; }
       ownMl = true;
       memcpy(ml, s.ml, sizeof(Meshlet) * n);
-      vskin = (Vtx*)allocFast(sizeof(Vtx) * (size_t)poolV, "vertices skin (inst)", false);
+      vskin = (Vtx*)allocFast(sizeof(Vtx) * (size_t)poolV, "skin vertices (inst)", false);
       if (!vskin) { unloadClone(); return false; }
       memcpy(vskin, s.vpool, sizeof(Vtx) * (size_t)poolV);
       vdraw = vskin;
       skm = s.skm; skBoxes = s.skBoxes;
-      mlVer = (uint32_t*)allocFast(sizeof(uint32_t) * n, "skin versao (inst)", false);
+      mlVer = (uint32_t*)allocFast(sizeof(uint32_t) * n, "skin version (inst)", false);
       if (!mlVer) { unloadClone(); return false; }
       memset(mlVer, 0, sizeof(uint32_t) * n);
       poseVer = 1;
@@ -5552,14 +5611,14 @@ struct Model {
       if (!animMem) { unloadClone(); return false; }
       cur = animMem; from = cur + 10 * boneCount; out = from + 10 * boneCount; pose = out + 10 * boneCount;
     } else {
-      ml = s.ml;                      // estático: tudo somente leitura, compartilha
+      ml = s.ml;                      // static: everything read-only, shared
       vdraw = s.vdraw;
     }
 
-    order = (uint16_t*)allocFast(sizeof(uint16_t) * n, "ordem (inst)", false);
-    skey  = (float*)   allocFast(sizeof(float)    * n, "chaves z (inst)", false);
-    vis   = (uint16_t*)allocFast(sizeof(uint16_t) * n, "visiveis (inst)", false);
-    vflag = (uint8_t*) allocFast(n,                    "flags vis. (inst)", false);
+    order = (uint16_t*)allocFast(sizeof(uint16_t) * n, "order (inst)", false);
+    skey  = (float*)   allocFast(sizeof(float)    * n, "z keys (inst)", false);
+    vis   = (uint16_t*)allocFast(sizeof(uint16_t) * n, "visible (inst)", false);
+    vflag = (uint8_t*) allocFast(n,                    "vis. flags (inst)", false);
     if (!vis || !vflag) { unloadClone(); return false; }
     if (!order || !skey) {
       if (order) heap_caps_free(order);
@@ -5569,11 +5628,11 @@ struct Model {
       for (int i = 0; i < mlCount; ++i) order[i] = (uint16_t)i;
     }
 
-    if (boneCount > 0) rebindPose();  // pose de repouso na instância
+    if (boneCount > 0) rebindPose();  // rest pose on the instance
     return true;
   }
 
-  // Carrega do SD. Se já havia algo carregado, descarrega antes; se o load falhar, não deixa lixo alocado.
+  // Loads from SD. If something was already loaded, unloads it first; if the load fails, leaves no garbage allocated.
   bool loadRzobj(const char* path) {
     unload();
     const bool ok = loadImpl(path);
@@ -5583,11 +5642,11 @@ struct Model {
 
   bool loadImpl(const char* path) {
     File f = SD.open(path, FILE_READ);
-    if (!f) { errf("nao abriu %s (existe no SD?)", path); return false; }
+    if (!f) { errf("couldn't open %s (is it on the SD?)", path); return false; }
 
     RzHeader h;
     if (!readAll(f, &h, sizeof(h)) || memcmp(h.magic, "RZOB", 4) != 0 || (h.version != 3 && h.version != 4)) {
-      errf("cabecalho invalido em %s (versao != 3? reconverta o .glb)", path);
+      errf("invalid header in %s (version != 3? reconvert the .glb)", path);
       f.close(); return false;
     }
     if (h.vertCount == 0 || h.indexCount < 3 || h.meshCount == 0) { f.close(); return false; }
@@ -5595,7 +5654,7 @@ struct Model {
                   (unsigned)h.vertCount, (unsigned)(h.indexCount / 3),
                   (unsigned)h.meshCount, (unsigned)h.texCount);
 
-    // ---- dados brutos (temporários: viram meshlets e são liberados antes das texturas) ----
+    // ---- raw data (temporary: becomes meshlets and is freed before the textures) ----
     Scoped sPos, sUv, sIdx, sMesh, sMap, sSk;
     const float* rawUv = nullptr;
     float* rawPos = (float*)(sPos.p = allocFast((size_t)h.vertCount * 12, "vertices (tmp)", false));
@@ -5622,7 +5681,7 @@ struct Model {
       }
     }
 
-    // v4 com skin: 4 ossos + 4 pesos por vértice, logo depois dos índices
+    // v4 with skin: 4 bones + 4 weights per vertex, right after the indices
     const uint8_t* rawSk = nullptr;
     if (h.version >= 4 && (h.flags & RZ_SKIN)) {
       uint8_t* k = (uint8_t*)(sSk.p = allocFast((size_t)h.vertCount * 8, "weights (tmp)", false));
@@ -5641,15 +5700,15 @@ struct Model {
     }
 
     // ---- meshlets ----
-    uint16_t* map = (uint16_t*)(sMap.p = allocFast((size_t)h.vertCount * 2, "mapa (tmp)", false));
+    uint16_t* map = (uint16_t*)(sMap.p = allocFast((size_t)h.vertCount * 2, "map (tmp)", false));
     if (!map) { f.close(); return false; }
     memset(map, 0xFF, (size_t)h.vertCount * 2);
 
     MeshletBuild b = {};
     b.pos = rawPos; b.uv = rawUv; b.idx = rawIdx; b.V = h.vertCount; b.map = map;
-    mbRun(b, rm, h.meshCount);                         // passada 1: só conta
-    if (b.nMl == 0) { errf("%s: no valid triangle", path); f.close(); return false; }
-    if (b.nMl > 32767) { errf("%s: too much meshlets (%u)", path, (unsigned)b.nMl); f.close(); return false; }
+    mbRun(b, rm, h.meshCount);                         // pass 1: count only
+    if (b.nMl == 0) { errf("%s: no valid triangles", path); f.close(); return false; }
+    if (b.nMl > 32767) { errf("%s: too many meshlets (%u)", path, (unsigned)b.nMl); f.close(); return false; }
     const uint32_t nMl = b.nMl, nV = b.nV, nT = b.nT;
 
     ml     = (Meshlet*)allocFast(sizeof(Meshlet) * (size_t)nMl, "meshlets", false);
@@ -5659,31 +5718,31 @@ struct Model {
     b.ml = ml; b.vp = vpool; b.tp = tpool;
     if (rawSk) {
       vsk   = (uint8_t*)allocFast(8 * (size_t)nV,             "weights",         false);
-      vskin = (Vtx*)    allocFast(sizeof(Vtx) * (size_t)nV,   "vertices skin", false);
+      vskin = (Vtx*)    allocFast(sizeof(Vtx) * (size_t)nV,   "skin vertices", false);
       if (!vsk || !vskin) { f.close(); return false; }
       b.sk = rawSk; b.sp = vsk;
     }
-    mbRun(b, rm, h.meshCount);                         // passada 2: grava
+    mbRun(b, rm, h.meshCount);                         // pass 2: write
     mlCount = (int)nMl;
     poolV = (int)nV;
-    if (vskin) memcpy(vskin, vpool, sizeof(Vtx) * (size_t)nV);   // u,v copiados 1x; a cada pose só as posições mudam
+    if (vskin) memcpy(vskin, vpool, sizeof(Vtx) * (size_t)nV);   // u,v copied once; on each pose only the positions change
     vdraw = vskin ? vskin : vpool;
     Serial.printf("  %u meshlets, %u vertices (%.2fx of original), %u triangles\n", (unsigned)nMl, (unsigned)nV,
                   (double)nV / (double)h.vertCount, (unsigned)nT);
 
     sPos.release(); sUv.release(); sIdx.release(); sMesh.release(); sMap.release(); sSk.release();
 
-    // ordem de desenho / lista de visíveis (internal RAM se sobrar; senão PSRAM)
-    order = (uint16_t*)allocFast(sizeof(uint16_t) * (size_t)mlCount, "ordem", false);
-    skey  = (float*)   allocFast(sizeof(float)    * (size_t)mlCount, "chaves z", false);
-    vis   = (uint16_t*)allocFast(sizeof(uint16_t) * (size_t)mlCount, "visiveis", false);
-    vflag = (uint8_t*) allocFast((size_t)mlCount,                    "flags vis.", false);
+    // draw order / visible list (internal RAM if it fits; otherwise PSRAM)
+    order = (uint16_t*)allocFast(sizeof(uint16_t) * (size_t)mlCount, "order", false);
+    skey  = (float*)   allocFast(sizeof(float)    * (size_t)mlCount, "z keys", false);
+    vis   = (uint16_t*)allocFast(sizeof(uint16_t) * (size_t)mlCount, "visible", false);
+    vflag = (uint8_t*) allocFast((size_t)mlCount,                    "vis. flags", false);
     if (!vis || !vflag) { f.close(); return false; }
     if (!order || !skey) { order = nullptr; skey = nullptr; }
     else for (int i = 0; i < mlCount; ++i) order[i] = (uint16_t)i;
 
     if (h.texCount > 0) {
-      texs = (TexData*)allocFast(sizeof(TexData) * h.texCount, "tab. texturas", false);
+      texs = (TexData*)allocFast(sizeof(TexData) * h.texCount, "texture table", false);
       if (!texs) { f.close(); return false; }
       for (uint32_t i = 0; i < h.texCount; ++i) {
         RzTexEntry te;
@@ -5698,14 +5757,14 @@ struct Model {
         const int tw_ = texs[i].w, th_ = texs[i].h;
         const size_t lin = (size_t)tw_ * th_ * 2;
 #if TEX_TILED
-        // o arquivo é linha a linha: lê pra um buffer temporário e reorganiza em blocos 4x4 (preenchimento = 0)
+        // the file is row by row: read into a temporary buffer and rearrange into 4x4 blocks (padding = 0)
         const size_t bytes = texBytes(tw_, th_);
-        // alinhada a 32 B: cada bloco 4x4 (32 B) cai inteiro numa linha do cache (sem alinhamento ele atravessaria 2 linhas)
+        // 32 B aligned: each 4x4 block (32 B) falls entirely within one cache line (unaligned it would cross 2 lines)
         texs[i].data = (uint16_t*)heap_caps_aligned_alloc(32, bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        if (!texs[i].data) { errf("sem memoria: textura (%u B)", (unsigned)bytes); f.close(); return false; }
+        if (!texs[i].data) { errf("out of memory: texture (%u B)", (unsigned)bytes); f.close(); return false; }
         {
           Scoped sTmp;
-          uint16_t* src = (uint16_t*)(sTmp.p = allocFast(lin, "textura (tmp)", false));
+          uint16_t* src = (uint16_t*)(sTmp.p = allocFast(lin, "texture (tmp)", false));
           if (!src || !readAll(f, src, lin)) { f.close(); return false; }
           memset(texs[i].data, 0, bytes);
           const int tpr_ = (tw_ + 3) >> 2;
@@ -5716,13 +5775,13 @@ struct Model {
           }
         }
 #else
-        texs[i].data = (uint16_t*)allocFast(lin, "textura", false);
+        texs[i].data = (uint16_t*)allocFast(lin, "texture", false);
         if (!texs[i].data || !readAll(f, texs[i].data, lin)) { f.close(); return false; }
 #endif
       }
 #if TEX_BAKE_ON
-      // 2ª passada (depois de TODAS as originais carregadas): original -> gera a versão filtrada -> APAGA a original -> o modelo usa só a filtrada.
-      // Não filtra texturas usadas por meshlet com color-key (ficam originais) nem sem nenhum uso.
+      // 2nd pass (after ALL originals are loaded): original -> generates the filtered version -> DELETES the original -> the model uses only the filtered one.
+      // Does not filter textures used by a color-keyed meshlet (they stay original) or not used at all.
       {
         size_t bakedBytes = 0, freedBytes = 0; int baked = 0;
         for (int i = 0; i < texCount; ++i) {
@@ -5731,7 +5790,7 @@ struct Model {
           bool used = false, hasKey = false;
           for (int m = 0; m < mlCount; ++m) if (ml[m].tex == i) { used = true; if (ml[m].flags & RZM_KEY) { hasKey = true; break; } }
           if (!used || hasKey) continue;
-          int bs0 = TEX_BAKE_SHIFT;                                  // fator adaptativo: 32x32 -> 4x, 64x64 -> 4x, 128x128 -> 2x ...
+          int bs0 = TEX_BAKE_SHIFT;                                  // adaptive factor: 32x32 -> 4x, 64x64 -> 4x, 128x128 -> 2x ...
           const int mx = t.w > t.h ? t.w : t.h;
           while (bs0 > 1 && (mx << bs0) > TEX_BAKE_MAX_DIM) --bs0;
           bool ok = false;
@@ -5742,34 +5801,34 @@ struct Model {
             uint16_t* nd = bakeFilteredTexture(t.data, t.w, t.h, t.repeat, bs);
             if (!nd) continue;
             freedBytes += texBytes(t.w, t.h);
-            heap_caps_free(t.data);                                  // a original some: só existe a filtrada
+            heap_caps_free(t.data);                                  // the original is gone: only the filtered one exists
             t.data = nd; t.bs = (uint8_t)bs; bakedBytes += fb; ++baked; ok = true;
           }
-          if (!ok) Serial.printf("  WARN: textura %d (%dx%d) sem PSRAM p/ o filtro pre-calculado: fica original (amostragem por ponto)\n", i, t.w, t.h);
+          if (!ok) Serial.printf("  WARN: texture %d (%dx%d): no PSRAM for the prebaked filter, keeping original (point sampling)\n", i, t.w, t.h);
         }
-        Serial.printf("  texturas filtradas (bake): %d, %u B na PSRAM (originais descartadas: %u B)\n", baked, (unsigned)bakedBytes, (unsigned)freedBytes);
+        Serial.printf("  filtered textures (baked): %d, %u B in PSRAM (originals discarded: %u B)\n", baked, (unsigned)bakedBytes, (unsigned)freedBytes);
       }
 #endif
     }
 
-    // bloco de skin (ossos, clipes, keyframes): depois das texturas
+    // skin block (bones, clips, keyframes): after the textures
     if (rawSk && !loadSkin(f)) { f.close(); return false; }
-    if (rawSk && !buildSkinInfo()) { f.close(); return false; }   // caixas de bind / meshlets rígidos (precisa de vsk + boneCount)
+    if (rawSk && !buildSkinInfo()) { f.close(); return false; }   // bind boxes / rigid meshlets (needs vsk + boneCount)
 
     f.close();
     vertCount = (int)h.vertCount;
     triCount  = (int)(h.indexCount / 3);
-    if (boneCount > 0) rebindPose();       // pose de repouso: posiciona vskin e as AABBs dos meshlets
+    if (boneCount > 0) rebindPose();       // rest pose: positions vskin and the meshlet AABBs
     return true;
   }
 
   // ---------------------------------------------------------------------------------------------------------------
-  //  Skinning + animação
-  //  Por quadro (só se a pose mudou): TRS local de cada osso (amostrado do clipe, com crossfade) -> matriz de mundo
-  //  (hierarquia) -> pose = mundo * invBind (~10 ossos: desprezível) -> cada vértice vira a soma ponderada de até 4
-  //  ossos, gravada em vskin. As AABBs dos meshlets são recalculadas junto, então frustum culling e z-order seguem
-  //  exatos na pose atual. O raster não muda: o draw() só lê vdraw. Tudo roda no fluxo do loop(), FORA do quadro
-  //  (os 2 núcleos só leem esses buffers durante renderScene), por isso não há lock.
+  //  Skinning + animation
+  //  Per frame (only if the pose changed): local TRS of each bone (sampled from the clip, with crossfade) -> world matrix
+  //  (hierarchy) -> pose = world * invBind (~10 bones: negligible) -> each vertex becomes the weighted sum of up to 4
+  //  bones, written to vskin. The meshlet AABBs are recomputed along with it, so frustum culling and z-order remain
+  //  exact in the current pose. The raster doesn't change: draw() only reads vdraw. Everything runs in the loop() flow, OUTSIDE the frame
+  //  (both cores only read these buffers during renderScene), so there is no lock.
   // ---------------------------------------------------------------------------------------------------------------
   bool loadSkin(File &f) {
     RzSkinHdr sh;
@@ -5782,10 +5841,10 @@ struct Model {
     const int bc = (int)sh.boneCount;
     memcpy(rootM, sh.root, sizeof(rootM));
 
-    bones = (SkBone*)allocFast(sizeof(SkBone) * (size_t)bc, "ossos", false);
+    bones = (SkBone*)allocFast(sizeof(SkBone) * (size_t)bc, "bones", false);
     if (!bones || !readAll(f, bones, sizeof(SkBone) * (size_t)bc)) return false;
     for (int i = 0; i < bc; ++i)
-      if (bones[i].parent >= i) { errf("bone %d: father (%d) must come before son", i, (int)bones[i].parent); return false; }
+      if (bones[i].parent >= i) { errf("bone %d: parent (%d) must come before child", i, (int)bones[i].parent); return false; }
 
     animMem = (float*)allocFast(sizeof(float) * (size_t)bc * (10 * 3 + 12), "pose/anim", true);
     if (!animMem) return false;
@@ -5793,7 +5852,7 @@ struct Model {
     boneCount = bc;
 
     if (sh.clipCount) {
-      clips = (AnimClip*)allocFast(sizeof(AnimClip) * (size_t)sh.clipCount, "clipes", false);
+      clips = (AnimClip*)allocFast(sizeof(AnimClip) * (size_t)sh.clipCount, "clips", false);
       if (!clips) return false;
       size_t totalKeys = 0;
       for (int i = 0; i < (int)sh.clipCount; ++i) {
@@ -5812,13 +5871,13 @@ struct Model {
       for (int i = 0; i < (int)sh.clipCount; ++i) { clips[i].keys = p; p += (size_t)clips[i].nFrames * (size_t)bc; }
       clipCount = (int)sh.clipCount;
     }
-    Serial.printf("  esqueleto: %d ossos, %d clipes\n", boneCount, clipCount);
+    Serial.printf("  skeleton: %d bones, %d clips\n", boneCount, clipCount);
     for (int i = 0; i < clipCount; ++i)
-      Serial.printf("    [%d] %-19s %.2f s, %u quadros\n", i, clips[i].name, (double)clips[i].duration, (unsigned)clips[i].nFrames);
+      Serial.printf("    [%d] %-19s %.2f s, %u frames\n", i, clips[i].name, (double)clips[i].duration, (unsigned)clips[i].nFrames);
     return true;
   }
 
-  // ---- consulta ----
+  // ---- queries ----
   bool        skinned() const        { return boneCount > 0; }
   int         animCount() const      { return clipCount; }
   const char* animName(int i) const  { return (i >= 0 && i < clipCount) ? clips[i].name : nullptr; }
@@ -5827,12 +5886,12 @@ struct Model {
     for (int i = 0; i < clipCount; ++i) if (strcmp(clips[i].name, name) == 0) return i;
     return -1;
   }
-  bool  animPlaying() const  { return animPlay; }                       // false quando um clipe sem loop chegou ao fim
-  int   currentAnim() const  { return animClip; }                       // -1 = nenhum (após stopAnim)
+  bool  animPlaying() const  { return animPlay; }                       // false when a non-looping clip has reached the end
+  int   currentAnim() const  { return animClip; }                       // -1 = none (after stopAnim)
   float animTime() const     { return animT; }
 
-  // Toca o clipe `clip`. loop=false: congela no último quadro e animPlaying() vira false. speed < 0 toca ao contrário.
-  // blendSec > 0: crossfade a partir da pose que estava na tela (0 = corte seco). Chame de fora de um quadro (ex.: setup/loop).
+  // Plays clip `clip`. loop=false: freezes on the last frame and animPlaying() becomes false. speed < 0 plays backwards.
+  // blendSec > 0: crossfade from the pose that was on screen (0 = hard cut). Call from outside a frame (e.g. setup/loop).
   bool playAnim(int clip, bool loop = true, float speed = 1.0f, float blendSec = 0.15f) {
     if (!pose || clip < 0 || clip >= clipCount) return false;
     if (blendSec > 0.0f) {
@@ -5850,37 +5909,37 @@ struct Model {
     return playAnim(findAnim(name), loop, speed, blendSec);
   }
 
-  // Para a animação. resetPose=true volta ao bind pose (pose de repouso do .glb); false congela na pose atual.
+  // Stops the animation. resetPose=true returns to bind pose (the .glb rest pose); false freezes at the current pose.
   void stopAnim(bool resetPose = true) {
     animPlay = false; blending = false; animClip = -1; animT = 0.0f;
     if (resetPose) rebindPose();
   }
 
-  // Avança o relógio da animação em dt segundos e, se algo mudou, refaz a pose e os vértices. Custo zero com tudo parado.
-  // Chame 1x por quadro ANTES de renderScene() (ex.: no loop(), logo após calcular o dt).
+  // Advances the animation clock by dt seconds and, if anything changed, redoes the pose and vertices. Zero cost when everything is still.
+  // Call once per frame BEFORE renderScene() (e.g. in loop(), right after computing dt).
   void updateAnim(float dt) {
     if (!pose || (!animPlay && !blending && !poseDirty)) return;
     const int n = 10 * boneCount;
     const bool wasPlaying = animPlay;
-    // 1) relógio (barato): sempre avança, mesmo com a instância escondida
+    // 1) clock (cheap): always advances, even with the instance hidden
     if (animPlay) {
       const AnimClip& c = clips[animClip];
       const float d = c.duration;
       animT += dt * animSpeed;
-      if (d <= 0.0f) {                                   // clipe de 1 quadro: pose fixa
+      if (d <= 0.0f) {                                   // 1-frame clip: fixed pose
         animT = 0.0f; animPlay = false;
       } else if (animLoop) {
         if (animT >= d || animT < 0.0f) { animT = fmodf(animT, d); if (animT < 0.0f) animT += d; }
       } else if (animSpeed >= 0.0f ? (animT >= d) : (animT <= 0.0f)) {
-        animT = (animSpeed >= 0.0f) ? d : 0.0f; animPlay = false;   // fim: segura o último quadro
+        animT = (animSpeed >= 0.0f) ? d : 0.0f; animPlay = false;   // end: holds the last frame
       }
     }
     if (blending) blendT += dt;
 
-    // 2) instância escondida: nada vai ser desenhado, então adia amostragem + pose + AABBs (a parte cara) até ela voltar a ser visível
+    // 2) hidden instance: nothing will be drawn, so postpone sampling + pose + AABBs (the expensive part) until it is visible again
     if (!isVisible) { poseDirty = true; return; }
 
-    // 3) amostragem + mistura + pose
+    // 3) sampling + blending + pose
     if ((wasPlaying || poseDirty) && animClip >= 0) sampleClip(clips[animClip], animT, cur);
     if (blending) {
       const float a = (blendDur > 0.0f) ? blendT / blendDur : 1.0f;
@@ -5892,7 +5951,7 @@ struct Model {
     applyPose();
   }
 
-  // volta ao bind pose (TRS de repouso do esqueleto) e atualiza vértices/AABBs
+  // returns to bind pose (the skeleton's rest TRS) and updates vertices/AABBs
   void rebindPose() {
     if (!pose) return;
     for (int b = 0; b < boneCount; ++b) {
@@ -5906,7 +5965,7 @@ struct Model {
     applyPose();
   }
 
-  // amostra o clipe no instante t (s): lerp entre 2 quadros vizinhos (t, s: lerp; q: nlerp pelo caminho curto)
+  // samples the clip at time t (s): lerp between 2 neighboring frames (t, s: lerp; q: nlerp along the short path)
   void sampleClip(const AnimClip& c, float t, float* o) const {
     const int bc = boneCount;
     int f0 = 0, f1 = 0;
@@ -5934,7 +5993,7 @@ struct Model {
     }
   }
 
-  // out = mistura(from, cur, a) osso a osso
+  // out = blend(from, cur, a) bone by bone
   void blendLocal(float a) {
     for (int b = 0; b < boneCount; ++b) {
       const float *A = from + 10 * b, *B = cur + 10 * b;
@@ -5947,7 +6006,7 @@ struct Model {
     }
   }
 
-  // TRS locais (out) -> matrizes de pose
+  // local TRS (out) -> pose matrices
   void buildPose() {
     for (int b = 0; b < boneCount; ++b) {
       const float* L = out + 10 * b;
@@ -5965,31 +6024,31 @@ struct Model {
   }
 
   // @@SKIN_CLASS_BEGIN
-  // ---- skinning PREGUIÇOSO por meshlet ----
-  // Antes: a cada pose nova TODOS os vértices (visíveis ou não) eram skinned, num núcleo só, e a AABB de cada meshlet saía de
-  // 6 comparações por vértice. Agora:
-  //  1) applyPose() só monta as matrizes (poucos ossos) e a AABB conservativa de cada meshlet a partir das caixas de bind
-  //     (updateSkinBounds): frustum/z-order/Hi-Z já funcionam sem nenhum vértice skinned;
-  //  2) prepare() conta quantos meshlets VISÍVEIS estão com vskin velho (mlVer != poseVer);
-  //  3) a fase de skinning (r3dRenderTo) divide esses meshlets entre os 2 núcleos ANTES das faixas (skinMeshlet).
-  // Meshlet de fora da tela / de outro modelo não custa nada; pose parada não custa nada.
+  // ---- LAZY per-meshlet skinning ----
+  // Before: on each new pose ALL vertices (visible or not) were skinned, on a single core, and each meshlet's AABB came from
+  // 6 comparisons per vertex. Now:
+  //  1) applyPose() only builds the matrices (few bones) and each meshlet's conservative AABB from the bind boxes
+  //     (updateSkinBounds): frustum/z-order/Hi-Z already work without any skinned vertex;
+  //  2) prepare() counts how many VISIBLE meshlets have stale vskin (mlVer != poseVer);
+  //  3) the skinning phase (r3dRenderTo) splits those meshlets between the 2 cores BEFORE the bands (skinMeshlet).
+  // An off-screen meshlet / one from another model costs nothing; a still pose costs nothing.
   bool buildSkinInfo() {
     if (!vsk || boneCount <= 0 || mlCount <= 0) return true;
     const int n = mlCount;
     skm   = (SkMl*)    allocFast(sizeof(SkMl) * (size_t)n,      "skin meshlets", false);
-    mlVer = (uint32_t*)allocFast(sizeof(uint32_t) * (size_t)n,  "skin versao",   false);
+    mlVer = (uint32_t*)allocFast(sizeof(uint32_t) * (size_t)n,  "skin version",   false);
     if (!skm || !mlVer) return false;
     memset(mlVer, 0, sizeof(uint32_t) * (size_t)n);
-    uint64_t* masks = (uint64_t*)allocFast(sizeof(uint64_t) * (size_t)n, "skin mascaras (tmp)", false);
+    uint64_t* masks = (uint64_t*)allocFast(sizeof(uint64_t) * (size_t)n, "skin masks (tmp)", false);
     if (!masks) return false;
     uint32_t totalBoxes = 0;
-    for (int i = 0; i < n; ++i) {                       // passo 1: normaliza pesos, caixa de bind, classifica
+    for (int i = 0; i < n; ++i) {                       // step 1: normalize weights, bind box, classify
       const Meshlet& s = ml[i];
       const Vtx* src = vpool + s.vOff;
       uint8_t* sk = vsk + 8 * (size_t)s.vOff;
       float mn[3] = { 1e30f, 1e30f, 1e30f }, mx[3] = { -1e30f, -1e30f, -1e30f };
       uint64_t mask = 0;
-      int code = -1;                                     // -1 vazio | 0..254 rígido no osso | 255 todos estáticos | -2 misto
+      int code = -1;                                     // -1 empty | 0..254 rigid on the bone | 255 all static | -2 mixed
       for (int j = 0; j < s.nv; ++j, sk += 8) {
         normalizeSkinWeights(sk, boneCount);
         const Vtx& p = src[j];
@@ -6015,10 +6074,10 @@ struct Model {
       totalBoxes += k.nb;
     }
     if (totalBoxes) {
-      skBoxes = (SkBox*)allocFast(sizeof(SkBox) * (size_t)totalBoxes, "skin caixas", false);
+      skBoxes = (SkBox*)allocFast(sizeof(SkBox) * (size_t)totalBoxes, "skin boxes", false);
       if (!skBoxes) { heap_caps_free(masks); return false; }
     }
-    for (int i = 0; i < n; ++i) {                       // passo 2: uma caixa de bind por osso, só nos meshlets mistos
+    for (int i = 0; i < n; ++i) {                       // step 2: one bind box per bone, only for mixed meshlets
       const SkMl& k = skm[i];
       if (k.rigid) continue;
       const Meshlet& s = ml[i];
@@ -6047,11 +6106,11 @@ struct Model {
     }
     heap_caps_free(masks);
     int rig = 0; for (int i = 0; i < n; ++i) rig += skm[i].rigid;
-    Serial.printf("  skin: %d de %d meshlets rigidos (skinning sem pesos + cone de backface), %u caixas por osso\n", rig, n, (unsigned)totalBoxes);
+    Serial.printf("  skin: %d of %d meshlets rigid (weightless skinning + backface cone), %u per-bone boxes\n", rig, n, (unsigned)totalBoxes);
     return true;
   }
 
-  // AABB conservativa de cada meshlet na pose atual, SEM olhar vértices (ver comentário de SkMl).
+  // conservative AABB of each meshlet in the current pose, WITHOUT looking at vertices (see the SkMl comment).
   void updateSkinBounds() {
     if (!skm || !pose) return;
     for (int i = 0; i < mlCount; ++i) {
@@ -6083,18 +6142,18 @@ struct Model {
     buildPose();
     updateSkinBounds();
     if (++poseVer == 0) { poseVer = 1; if (mlVer) memset(mlVer, 0, sizeof(uint32_t) * (size_t)mlCount); }
-    boundsDirty = true;      // as AABBs dos meshlets mudaram => a AABB do modelo também
+    boundsDirty = true;      // meshlet AABBs changed => the model AABB too
   }
 
-  void skinMeshlet(int id);                              // definida depois da classe (IRAM, ver Model::draw)
-  // item `vi` da lista de visíveis: skinna o meshlet se o vskin dele está velho. Chamado pelos 2 núcleos (cada meshlet por 1 só).
+  void skinMeshlet(int id);                              // defined after the class (IRAM, see Model::draw)
+  // item `vi` of the visible list: skins the meshlet if its vskin is stale. Called by both cores (each meshlet by only 1).
   void skinVisible(int vi) {
     const int id = vis[vi] & 0x7FFF;
     if (mlVer[id] != poseVer) skinMeshlet(id);
   }
   // @@SKIN_CLASS_END
 
-  // AABB do modelo = união das AABBs dos meshlets (1 passada pelos cabeçalhos; só roda de novo se a pose mudou)
+  // model AABB = union of the meshlet AABBs (1 pass over the headers; only runs again if the pose changed)
   void computeBounds() {
     float mn[3] = { 1e30f, 1e30f, 1e30f }, mx[3] = { -1e30f, -1e30f, -1e30f };
     for (int i = 0; i < mlCount; ++i) {
@@ -6111,7 +6170,7 @@ struct Model {
 
 
   Mat4 getModelMatrix() const {
-    // = T * Rz * Ry * Rx * S, expandido na mão (antes: 6 matMul 4x4 + 3 matrizes de rotação por modelo por quadro)
+    // = T * Rz * Ry * Rx * S, expanded by hand (before: 6 4x4 matMul + 3 rotation matrices per model per frame)
     const float cx = cosf(rotation.x), sx = sinf(rotation.x);
     const float cy = cosf(rotation.y), sy = sinf(rotation.y);
     const float cz = cosf(rotation.z), sz = sinf(rotation.z);
@@ -6126,16 +6185,16 @@ struct Model {
     return M;
   }
 
-  // Passo SERIAL do mestre (antes de liberar as faixas): descarta os meshlets fora do frustum, ordena frente->trás
-  // e publica a lista `vis`. Os 2 núcleos só LEEM `vis`; cada faixa ainda faz seu teste de linhas.
-  // Frente->trás = early-z: o que vem atrás falha no z-test sem amostrar textura.
-  // Os cabeçalhos (PSRAM) são lidos UMA vez, em sequência; o sort e a montagem de `vis` só mexem em arrays pequenos
-  // (internal RAM, veja promoteFrameData). Insertion sort sobre a ordem do quadro anterior (~O(n)); com orçamento
-  // de deslocamentos: se estourar (câmera "teleportou"), cai num std::sort.
-  // Extras (todos com chave em gOpt):
-  //  - cull do MODELO: AABB do modelo contra o frustum antes de olhar qualquer meshlet;
-  //  - far: descarta meshlet além de farW (farW <= 0 ou gOpt.farCull = false desliga);
-  //  - cone de normais: se TODAS as faces do meshlet viram as costas p/ a câmera, o meshlet inteiro some (não projeta nem 1 vértice).
+  // SERIAL step of the master (before releasing the bands): discards meshlets outside the frustum, sorts front->back
+  // and publishes the `vis` list. Both cores only READ `vis`; each band still does its own row test.
+  // Front->back = early-z: what comes behind fails the z test without sampling texture.
+  // The headers (PSRAM) are read ONCE, sequentially; the sort and building `vis` only touch small arrays
+  // (internal RAM, see promoteFrameData). Insertion sort over the previous frame's order (~O(n)); with a shift
+  // budget: if exceeded (camera "teleported"), falls back to std::sort.
+  // Extras (all with a switch in gOpt):
+  //  - MODEL cull: model AABB against the frustum before looking at any meshlet;
+  //  - far: discards meshlets beyond farW (farW <= 0 or gOpt.farCull = false disables);
+  //  - normal cone: if ALL faces of the meshlet face away from the camera, the whole meshlet is gone (not even 1 vertex is projected).
   void prepare(const Mat4 &MVP, float nearW, float farW = 0.0f) {
     visCount = 0;
     skinPending = 0;
@@ -6145,7 +6204,7 @@ struct Model {
     R3DStats* const sp = &gStat[2];
     (void)sp;
 
-    // planos do frustum no formato p·(x,y,z,1) >= 0 (= dentro): esq, dir, baixo, cima, near
+    // frustum planes in the form p·(x,y,z,1) >= 0 (= inside): left, right, bottom, top, near
     float P[5][4], A[5][3];
     for (int k = 0; k < 4; ++k) {
       P[0][k] = M[3][k] + M[0][k];
@@ -6160,7 +6219,7 @@ struct Model {
     const bool farOn = gOpt.farCull && farW > 0.0f;
     const float aw0 = fabsf(M[3][0]), aw1 = fabsf(M[3][1]), aw2 = fabsf(M[3][2]);
 
-    // ---- cull do modelo inteiro ----
+    // ---- whole-model cull ----
     if (gOpt.modelCull) {
       if (boundsDirty) computeBounds();
       bool out = false;
@@ -6176,12 +6235,12 @@ struct Model {
       if (out) { R3D_STAT(sp, model); return; }
     }
 
-    // ---- backface em bloco: posição da câmera no espaço do modelo, a partir do MVP ----
-    // A câmera é o ponto que o MVP manda p/ x=y=w=0: vetor nulo das linhas X, Y, W (cofactores). O sinal de e[3] carrega a
-    // "mão" da projeção (inclui escala negativa/espelho no modelo): área de tela > 0  <=>  sign(e3) * n·(A - câmera) > 0
-    // (n = (B-A)x(C-A), A = vértice do triângulo). Verificado numericamente (20 mil triângulos/câmeras/modelos aleatórios).
+    // ---- block backface: camera position in model space, from the MVP ----
+    // The camera is the point the MVP sends to x=y=w=0: null vector of rows X, Y, W (cofactors). The sign of e[3] carries the
+    // projection "handedness" (includes negative scale/mirroring in the model): screen area > 0  <=>  sign(e3) * n·(A - camera) > 0
+    // (n = (B-A)x(C-A), A = triangle vertex). Verified numerically (20 thousand random triangles/cameras/models).
     const bool noDbl = ignoreDouble();
-    bool coneOn = gOpt.cone && cull != CULL_NONE;   // skinned: só os meshlets RÍGIDOS usam o cone (câmera no espaço do osso)
+    bool coneOn = gOpt.cone && cull != CULL_NONE;   // skinned: only RIGID meshlets use the cone (camera in bone space)
     float eye[3] = { 0, 0, 0 }, coneSgn = 0.0f;
     if (coneOn) {
       const float* X = M[0]; const float* Y = M[1]; const float* W = M[3];
@@ -6197,26 +6256,26 @@ struct Model {
         const float ie = 1.0f / e3;
         eye[0] = e0 * ie; eye[1] = e1 * ie; eye[2] = e2 * ie;
         const float q = (e3 > 0.0f) ? 1.0f : -1.0f;
-        // culled <=> (modo POS: q*t > 0 ; modo NEG: q*t < 0), t = n·(A - câmera). O cone testa "t tem o sinal coneSgn p/ todas as faces"
+        // culled <=> (POS mode: q*t > 0 ; NEG mode: q*t < 0), t = n·(A - camera). The cone tests "t has sign coneSgn for all faces"
         coneSgn = ((cull == CULL_POS_AREA) ? q : -q) * (1.0f / 127.0f);
       }
     }
     const bool skCone = coneOn && skm && pose && boneCount > 0;
     if (skCone) skBoneEyes(pose, boneCount, eye, coneSgn, gBoneEye);
 
-    // passe sequencial: chave de profundidade + teste de frustum de cada meshlet
+    // sequential pass: depth key + frustum test of each meshlet
     for (int i = 0; i < mlCount; ++i) {
       const Meshlet &s = ml[i];
-      if (doSort) skey[i] = M[3][0]*s.c[0] + M[3][1]*s.c[1] + M[3][2]*s.c[2] + M[3][3];   // w = profundidade de view
+      if (doSort) skey[i] = M[3][0]*s.c[0] + M[3][1]*s.c[1] + M[3][2]*s.c[2] + M[3][3];   // w = view depth
       R3D_STAT(sp, ml);
-      // AABB fora de um plano <=> o MAIOR valor de p·X na caixa é < 0 (= os 8 cantos fora do mesmo plano)
+      // AABB outside a plane <=> the LARGEST value of p·X in the box is < 0 (= all 8 corners outside the same plane)
       uint8_t f = 1;
       float dN = 0.0f, eN = 0.0f;
       for (int p = 0; p < 5; ++p) {
         const float d = P[p][0]*s.c[0] + P[p][1]*s.c[1] + P[p][2]*s.c[2] + P[p][3];
         const float e = A[p][0]*s.h[0] + A[p][1]*s.h[1] + A[p][2]*s.h[2];
         if (d + e < 0.0f) { f = 0; break; }
-        dN = d; eN = e;                         // no último passo (p=4) são os valores do plano near
+        dN = d; eN = e;                         // on the last step (p=4) these are the near plane values
       }
       if (!f) { R3D_STAT(sp, frustum); vflag[i] = 0; continue; }
       if (farOn) {
@@ -6224,11 +6283,11 @@ struct Model {
         if (farW - wc + (aw0*s.h[0] + aw1*s.h[1] + aw2*s.h[2]) < 0.0f) { R3D_STAT(sp, frustum); vflag[i] = 0; continue; }
       }
       if (coneOn && s.cc < 255 && (noDbl || !(s.flags & RZM_DOUBLE))) {
-        // todas as faces de costas <=> dot(v, eixo) >= corte*|v| + raio   (v = centro - câmera; raio = soma das meias-extensões, >= esfera)
+        // all backfaces <=> dot(v, axis) >= cutoff*|v| + radius   (v = center - camera; radius = sum of half-extents, >= sphere)
         if (!skCone) {
           if (coneBackfacing(s.ca, s.cc, s.c, s.h, eye[0], eye[1], eye[2], coneSgn)) { R3D_STAT(sp, cone); vflag[i] = 0; continue; }
         } else {
-          const SkMl& k = skm[i];                  // skinned: só meshlet rígido; o cone vive no bind pose => câmera no espaço do osso
+          const SkMl& k = skm[i];                  // skinned: rigid meshlet only; the cone lives in bind pose => camera in bone space
           if (k.rigid) {
             if (k.bone == 255) {
               if (coneBackfacing(s.ca, s.cc, k.bc, k.bh, eye[0], eye[1], eye[2], coneSgn)) { R3D_STAT(sp, cone); vflag[i] = 0; continue; }
@@ -6239,7 +6298,7 @@ struct Model {
           }
         }
       }
-      if ((dN - eN) >= 0.0f) f = 2;             // MENOR w na caixa >= near: a projeção da caixa é confiável
+      if ((dN - eN) >= 0.0f) f = 2;             // SMALLEST w in the box >= near: the box projection is reliable
       vflag[i] = f;
     }
 
@@ -6263,7 +6322,7 @@ struct Model {
     }
 
     int n = 0, stale = 0;
-    const uint32_t* const mv = mlVer;             // nullptr => modelo estático
+    const uint32_t* const mv = mlVer;             // nullptr => static model
     for (int i = 0; i < mlCount; ++i) {
       const int id = order ? order[i] : i;
       const uint8_t f = vflag[id];
@@ -6276,8 +6335,8 @@ struct Model {
     skinPending = stale;
   }
 
-  // Depois que os buffers grandes (z, cores, DMA) e as tarefas já existem: move pra internal RAM os arrays que o
-  // mestre e as faixas tocam o tempo todo (pequenos), se sobrar espaço. Chame 1x por modelo, no setup().
+  // After the big buffers (z, colors, DMA) and the tasks exist: moves to internal RAM the arrays that the
+  // master and the bands touch all the time (small), if there is room. Call once per model, in setup().
   void promoteFrameData() {
     if (mlCount <= 0) return;
 #if MODEL_FORCE_PSRAM
@@ -6293,7 +6352,7 @@ struct Model {
       skey  = (float*)   moveInternal(skey,  4 * n);
     }
     Serial.printf("  per-frame arrays (%u meshlets): %s\n", (unsigned)n, (vis != v0) ? "internal RAM" : "PSRAM (no space)");
-    if (vskin && poolV > 0) {                       // vértices skinned: lidos por todas as faixas a cada quadro
+    if (vskin && poolV > 0) {                       // skinned vertices: read by all bands every frame
       Vtx* v1 = vskin;
       vskin = (Vtx*)moveInternal(vskin, sizeof(Vtx) * (size_t)poolV);
       vdraw = vskin;
@@ -6301,12 +6360,12 @@ struct Model {
     }
   }
 
-  // Move texturas pra internal RAM, das mais "densas" (triângulos que a usam / bytes) pras menos, enquanto
-  // sobrar PROMOTE_RESERVE. A cache de dados da PSRAM é pequena; textura em internal RAM não sofre miss.
+  // Moves textures to internal RAM, from the "densest" (triangles using it / bytes) to the least, while
+  // PROMOTE_RESERVE remains. The PSRAM data cache is small; a texture in internal RAM suffers no misses.
   void promoteTextures() {
 #if !PROMOTE_TEXTURES
-    Serial.printf("  texturas: todas na PSRAM (%d)\n", texCount);
-    return;                       // desligado: texturas permanecem na PSRAM
+    Serial.printf("  textures: all in PSRAM (%d)\n", texCount);
+    return;                       // disabled: textures stay in PSRAM
 #endif
     if (!texs || texCount <= 0 || mlCount <= 0) return;
     uint32_t* use = (uint32_t*)heap_caps_malloc(sizeof(uint32_t) * (size_t)texCount, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -6318,31 +6377,31 @@ struct Model {
       int best = -1; float bestScore = 0.0f;
       for (int i = 0; i < texCount; ++i) {
         if (!use[i] || !texs[i].data) continue;
-        const size_t hb = texBytes(texs[i].w << texs[i].bs, texs[i].h << texs[i].bs);   // tamanho real (filtrada = maior)
+        const size_t hb = texBytes(texs[i].w << texs[i].bs, texs[i].h << texs[i].bs);   // actual size (filtered = larger)
         const float sc = (float)use[i] / (float)hb;
         if (sc > bestScore) { bestScore = sc; best = i; }
       }
       if (best < 0) break;
       uint16_t*& blk = texs[best].data;
       const size_t bytes = texBytes(texs[best].w << texs[best].bs, texs[best].h << texs[best].bs);
-      use[best] = 0;                                   // não tenta de novo, caiba ou não
+      use[best] = 0;                                   // don't try again, whether it fits or not
       uint16_t* q = (uint16_t*)moveInternal(blk, bytes);
       if (q != blk) { blk = q; ++moved; movedBytes += bytes; }
     }
     heap_caps_free(use);
-    Serial.printf("  texturas em internal RAM: %d de %d (%u B)\n", moved, texCount, (unsigned)movedBytes);
+    Serial.printf("  textures in internal RAM: %d of %d (%u B)\n", moved, texCount, (unsigned)movedBytes);
   }
 
-  // definido DEPOIS da classe: função-membro definida dentro da classe é implicitamente inline (seção COMDAT) e, na IRAM,
-  // o linker põe os literais float DEPOIS do código => "dangerous relocation: l32r: literal placed after use".
+  // defined AFTER the class: a member function defined inside the class is implicitly inline (COMDAT section) and, in IRAM,
+  // the linker places the float literals AFTER the code => "dangerous relocation: l32r: literal placed after use".
   void draw(const Mat4 &MVP, const Target &T) const;
 };
 
 // @@SKIN_OUTCLASS_BEGIN
-// Skinna UM meshlet (só as posições; u,v de vskin ficam). Fora da classe pelo mesmo motivo do draw(): código na IRAM.
-//  - rígido estático: nada a fazer (vskin já tem o bind pose);
-//  - rígido num osso: 1 matriz em registradores p/ o meshlet inteiro, nenhum peso lido;
-//  - misto: por vértice, caminho de 0 / 1 / 2..4 influências (a maioria dos vértices de um personagem tem 1 ou 2).
+// Skins ONE meshlet (positions only; vskin's u,v stay). Outside the class for the same reason as draw(): code in IRAM.
+//  - static rigid: nothing to do (vskin already has the bind pose);
+//  - rigid on one bone: 1 matrix in registers for the whole meshlet, no weight read;
+//  - mixed: per vertex, path for 0 / 1 / 2..4 influences (most vertices of a character have 1 or 2).
 void HOT Model::skinMeshlet(int id) {
   const SkMl& k = skm[id];
   if (k.rigid && k.bone == 255) { mlVer[id] = poseVer; return; }
@@ -6367,15 +6426,15 @@ void HOT Model::skinMeshlet(int id) {
     for (int j = 0; j < nv; ++j, sk += 8) {
       const float x = src[j].x, y = src[j].y, z = src[j].z;
       const unsigned w0 = sk[4];
-      if (!w0) { dst[j].x = x; dst[j].y = y; dst[j].z = z; continue; }     // vértice estático
-      const float* P = pose + 12 * (size_t)sk[0];                           // índices de osso já validados em buildSkinInfo
+      if (!w0) { dst[j].x = x; dst[j].y = y; dst[j].z = z; continue; }     // static vertex
+      const float* P = pose + 12 * (size_t)sk[0];                           // bone indices already validated in buildSkinInfo
       float ox, oy, oz;
-      if (w0 == 255) {                                                      // 1 influência: sem multiplicar por peso
+      if (w0 == 255) {                                                      // 1 influence: no multiplication by weight
         ox = P[0]*x + P[1]*y + P[2]*z  + P[3];
         oy = P[4]*x + P[5]*y + P[6]*z  + P[7];
         oz = P[8]*x + P[9]*y + P[10]*z + P[11];
-      } else if (!sk[6]) {                                                  // 2 influências (caso mais comum em juntas): lerp, sem laço
-        const float* Q = pose + 12 * (size_t)sk[1];                         // pesos somam 255 (normalizeSkinWeights) => w1 = 1 - w0
+      } else if (!sk[6]) {                                                  // 2 influences (most common case at joints): lerp, no loop
+        const float* Q = pose + 12 * (size_t)sk[1];                         // weights sum to 255 (normalizeSkinWeights) => w1 = 1 - w0
         const float w = (float)w0 * k255;
         const float qx = Q[0]*x + Q[1]*y + Q[2]*z  + Q[3];
         const float qy = Q[4]*x + Q[5]*y + Q[6]*z  + Q[7];
@@ -6388,7 +6447,7 @@ void HOT Model::skinMeshlet(int id) {
         ox = w * (P[0]*x + P[1]*y + P[2]*z  + P[3]);
         oy = w * (P[4]*x + P[5]*y + P[6]*z  + P[7]);
         oz = w * (P[8]*x + P[9]*y + P[10]*z + P[11]);
-        for (int q = 1; q < 4; ++q) {                                       // pesos nulos já estão compactados no fim
+        for (int q = 1; q < 4; ++q) {                                       // zero weights are already packed at the end
           const unsigned wt = sk[4 + q];
           if (!wt) break;
           const float* Q = pose + 12 * (size_t)sk[q];
@@ -6417,7 +6476,7 @@ void HOT Model::draw(const Mat4 &MVP, const Target &T) const
     const float (*M)[4] = MVP.m;
     const float nearW = T.nearW;
 
-    // Planos "acima da faixa" / "abaixo da faixa" (margem de 1 linha). Um ponto com w>0 está na linha
+    // "above the band" / "below the band" planes (1 row margin). A point with w>0 is on row
     // syc = (0.5 - cy/w*0.5)*H; syc >= fy1+1  <=>  cy - kb*w <= 0 ;  syc < fy0-1  <=>  cy - ka*w > 0.
     const float ka = 1.0f - 2.0f * (fy0 - 1.0f) / fH;
     const float kb = 1.0f - 2.0f * (fy1 + 1.0f) / fH;
@@ -6426,7 +6485,7 @@ void HOT Model::draw(const Mat4 &MVP, const Target &T) const
     const float apa0 = fabsf(pa[0]), apa1 = fabsf(pa[1]), apa2 = fabsf(pa[2]);
     const float apb0 = fabsf(pb[0]), apb1 = fabsf(pb[1]), apb2 = fabsf(pb[2]);
 
-    // Hi-Z: o que modelos anteriores (e os meshlets mais perto deste) já gravaram na faixa vira oclusor
+    // Hi-Z: what previous models (and meshlets closer than this one) already wrote in the band becomes an occluder
     HiZ* const hzs = T.hz;
     R3DStats* const st = T.st;
     (void)st;
@@ -6435,7 +6494,7 @@ void HOT Model::draw(const Mat4 &MVP, const Target &T) const
     const bool smallOn = gOpt.smallCull;
     if (hzs && hzs->since >= 4) { hizBuild(T, *hzs); R3D_STAT(st, hizBuild); }
 
-    // modelo inteiro atrás do que já foi desenhado nesta faixa (ex.: um cenário/céu atrás de um personagem grande): pula tudo
+    // whole model behind what has already been drawn in this band (e.g. scenery/sky behind a large character): skip everything
     if (hzs && hzs->valid && !boundsDirty) {
       float mx0, mx1, my0, my1, mw;
       if (boxRect(M, bc, bh, fW, fH, mx0, mx1, my0, my1, mw) && mw >= nearW) {
@@ -6448,23 +6507,23 @@ void HOT Model::draw(const Mat4 &MVP, const Target &T) const
       const uint16_t e = vis[vi];
       const Meshlet &s = ml[e & 0x7FFF];
 
-      // ---- descarta o meshlet se a projeção dele não toca a faixa de linhas deste chamador ----
+      // ---- discards the meshlet if its projection doesn't touch this caller's row band ----
       if (e & 0x8000) {
         const float cx = s.c[0], cy = s.c[1], cz = s.c[2], hx = s.h[0], hy = s.h[1], hz = s.h[2];
         const float da = pa[0]*cx + pa[1]*cy + pa[2]*cz + pa[3];
-        if (da - (apa0*hx + apa1*hy + apa2*hz) > 0.0f) continue;     // tudo acima
+        if (da - (apa0*hx + apa1*hy + apa2*hz) > 0.0f) continue;     // all above
         const float db = pb[0]*cx + pb[1]*cy + pb[2]*cz + pb[3];
-        if (db + (apb0*hx + apb1*hy + apb2*hz) <= 0.0f) continue;    // tudo abaixo
+        if (db + (apb0*hx + apb1*hy + apb2*hz) <= 0.0f) continue;    // all below
       }
 
-      // ---- oclusão do meshlet inteiro (Hi-Z) / meshlet minúsculo ----
+      // ---- whole-meshlet occlusion (Hi-Z) / tiny meshlet ----
       if (hzs && hzs->since >= hzs->refresh) { hizBuild(T, *hzs); R3D_STAT(st, hizBuild); }
       if ((e & 0x8000) && ((hzs && hzs->valid) || smallOn)) {
         float rx0, rx1, ry0, ry1, wmin;
         if (boxRect(M, s.c, s.h, fW, fH, rx0, rx1, ry0, ry1, wmin)) {
           if (smallOn && (rx1 - rx0) < SMALL_CULL_PX && (ry1 - ry0) < SMALL_CULL_PX) { R3D_STAT(st, small); continue; }
           if (hzs && hzs->valid) {
-            const int zmax = (int)(rcpf(wmin) * T.depthScale) + HIZ_MARGIN;   // z do ponto mais perto da caixa
+            const int zmax = (int)(rcpf(wmin) * T.depthScale) + HIZ_MARGIN;   // z of the nearest point of the box
             if (hizHidden(*hzs, T.W, rx0, rx1, ry0, ry1, zmax)) { hzs->hits++; R3D_STAT(st, hizMl); continue; }
           }
         }
@@ -6476,14 +6535,14 @@ void HOT Model::draw(const Mat4 &MVP, const Target &T) const
       const uint8_t* tp = tpool + 3 * (size_t)s.tOff;
       const int nv = s.nv, nt = s.nt;
 
-      // ---- projeta os vértices do meshlet (≤ ML_MAXV, resultados em internal RAM) ----
+      // ---- projects the meshlet vertices (≤ ML_MAXV, results in internal RAM) ----
       for (int j = 0; j < nv; ++j) {
         const Vtx &p = vb[j];
         const float x = p.x, y = p.y, z = p.z;
         const float w  = M[3][0]*x + M[3][1]*y + M[3][2]*z + M[3][3];
         const float cx = M[0][0]*x + M[0][1]*y + M[0][2]*z + M[0][3];
         const float cy = M[1][0]*x + M[1][1]*y + M[1][2]*z + M[1][3];
-        // outcode do vértice contra os 5 planos do frustum, em espaço de clip (vale também atrás da câmera)
+        // vertex outcode against the 5 frustum planes, in clip space (also valid behind the camera)
         unsigned code = 0;
         if (cx < -w) code |= 1;
         if (cx >  w) code |= 2;
@@ -6496,7 +6555,7 @@ void HOT Model::draw(const Mat4 &MVP, const Target &T) const
         const float inv = rcpf(w);
         o.x = (cx * inv + 1.0f) * halfW;
         o.y = (1.0f - cy * inv) * halfH;
-        o.iw = inv;                         // 1/w (positivo); -1 = atrás do near
+        o.iw = inv;                         // 1/w (positive); -1 = behind near
         o.u = p.u; o.v = p.v;
       }
 
@@ -6505,7 +6564,7 @@ void HOT Model::draw(const Mat4 &MVP, const Target &T) const
       const bool key = tex && (s.flags & RZM_KEY);
       const bool rep = tex && td->repeat;
       const int fi = (tex ? 8 : 0) | (rep ? 2 : 0) | (key ? 1 : 0);
-      const int fbs = tex ? (int)td->bs : 0;                   // textura já filtrada pelo bake no load (0 = original)
+      const int fbs = tex ? (int)td->bs : 0;                   // texture already filtered by the bake on load (0 = original)
       const uint16_t* tdata = tex ? td->data : nullptr;
       const int tw = tex ? td->w : 1, th = tex ? td->h : 1;
       const int cullMode = ((s.flags & RZM_DOUBLE) && !noDbl) ? CULL_NONE : cull;
@@ -6513,14 +6572,14 @@ void HOT Model::draw(const Mat4 &MVP, const Target &T) const
       for (int ti = 0; ti < nt; ++ti, tp += 3) {
         const int l0 = tp[0], l1 = tp[1], l2 = tp[2];
 
-        // ---- frustum culling POR TRIÂNGULO ----
-        // Os 3 vértices fora do MESMO plano => o triângulo inteiro está fora. Um único AND de bytes.
+        // ---- PER-TRIANGLE frustum culling ----
+        // All 3 vertices outside the SAME plane => the whole triangle is outside. A single byte AND.
         if (oc[l0] & oc[l1] & oc[l2]) continue;
 
         const SV &A = sv[l0], &B = sv[l1], &C = sv[l2];
 
         if (A.iw >= 0.0f && B.iw >= 0.0f && C.iw >= 0.0f) {
-          // (esq/dir/cima/baixo da tela já foram tratados pelo outcode; falta só a faixa deste núcleo)
+          // (screen left/right/top/bottom were already handled by the outcode; only this core's band remains)
           if (max3f(A.y, B.y, C.y) < fy0 || min3f(A.y, B.y, C.y) >= fy1) continue;
           float areaHint = 0.0f;
           const bool areaValid = (cullMode != CULL_NONE);
@@ -6530,8 +6589,8 @@ void HOT Model::draw(const Mat4 &MVP, const Target &T) const
             if (cullMode == CULL_NEG_AREA && areaHint < 0.0f) continue;
           }
           if (hizTri && hzs->valid) {
-            // Hi-Z por triângulo: se o ponto MAIS PERTO dele (maior 1/w) já está atrás de tudo que cobre os tiles dele, nem monta gradientes.
-            // Só vale p/ triângulos pequenos: num grande o teste raramente fecha e o rasterTri já apara os spans por linha.
+            // per-triangle Hi-Z: if its NEAREST point (largest 1/w) is already behind everything covering its tiles, don't even build gradients.
+            // Only worth it for small triangles: on a large one the test rarely succeeds and rasterTri already trims spans per row.
             const float mnx = min3f(A.x, B.x, C.x), mxx = max3f(A.x, B.x, C.x);
             const float mny = min3f(A.y, B.y, C.y), mxy = max3f(A.y, B.y, C.y);
             if ((mxx - mnx) < 32.0f && (mxy - mny) < 32.0f) {
@@ -6544,7 +6603,7 @@ void HOT Model::draw(const Mat4 &MVP, const Target &T) const
         }
         if (A.iw < 0.0f && B.iw < 0.0f && C.iw < 0.0f) continue;
 
-        // ---- recorte contra o plano near (w >= nearW) ----
+        // ---- clipping against the near plane (w >= nearW) ----
         struct CV { float cx, cy, w, u, v; };
         const int lid[3] = { l0, l1, l2 };
         CV in[3];
@@ -6650,10 +6709,10 @@ int HR_W, HR_H;
 static uint16_t *colorBuf[2] = {nullptr, nullptr};
 static uint16_t *zBuf = nullptr;
 static uint16_t *dmaBuf[2] = {nullptr, nullptr};
-// scratch de projeção de UM meshlet por contexto de raster (0 = núcleo do loop, 1 = worker): internal RAM estática
+// projection scratch for ONE meshlet per raster context (0 = loop core, 1 = worker): static internal RAM
 static SV      gSV[2][ML_MAXV];
 static uint8_t gOC[2][ML_MAXV];
-// Hi-Z por contexto de raster (0 = núcleo do loop, 1 = worker): cabeçalho + tiles (alocados em r3dInit, pequenos)
+// Hi-Z per raster context (0 = loop core, 1 = worker): header + tiles (allocated in r3dInit, small)
 static HiZ      gHiz[2];
 static uint16_t* gHizMem[2] = {nullptr, nullptr};
 
@@ -6667,13 +6726,13 @@ static volatile float gShownFps = 0.0f;
 static char gFpsTxt[24] = "FPS: --";
 static uint32_t renderUsAcc = 0, renderFrames = 0, prepUsAcc = 0, waitUsAcc = 0;
 static unsigned long lastPrint = 0;
-static int64_t gLastUs = 0;        // relógio de 64 bits (micros() de 32 bits dá a volta a cada ~71 min)
+static int64_t gLastUs = 0;        // 64-bit clock (32-bit micros() wraps around every ~71 min)
 
-// ---------------- render: faixas distribuídas entre os núcleos ----------------
-// O quadro é dividido em RENDER_BANDS faixas horizontais. Cada núcleo pega a próxima faixa livre
-// (contador atômico), limpa as linhas dela e desenha a cena inteira só naquelas linhas.
-// Núcleo ocupado com o blit => o outro simplesmente pega mais faixas (balanceamento automático).
-#define R3D_MAX_DRAW 32       // modelos/instâncias desenhados por quadro (fila de desenho)
+// ---------------- render: bands distributed across the cores ----------------
+// The frame is split into RENDER_BANDS horizontal bands. Each core takes the next free band
+// (atomic counter), clears its rows and draws the whole scene only on those rows.
+// A core busy with the blit => the other simply takes more bands (automatic balancing).
+#define R3D_MAX_DRAW 32       // models/instances drawn per frame (draw queue)
 struct FrameJob {
   uint16_t* color;
   float nearW, depthScale;
@@ -6682,35 +6741,35 @@ struct FrameJob {
   Mat4 mvp[R3D_MAX_DRAW];
 };
 static FrameJob gJob;
-static int gBands = RENDER_BANDS;     // faixas do quadro atual: RENDER_BANDS com worker, 1 sem (faixa serve só p/ dividir entre núcleos)
+static int gBands = RENDER_BANDS;     // bands of the current frame: RENDER_BANDS with worker, 1 without (bands only serve to split between cores)
 static std::atomic<int> gNextBand(0);
 static std::atomic<int> gBandsDone(0);
 static TaskHandle_t gMasterTask = nullptr;
 static TaskHandle_t gWorkerTask = nullptr;
 
-// ---- PROFILER (R3D_PROFILE 1): imprime no Serial, 1x por segundo, onde o tempo de cada quadro 3D vai ----
-// (o valor padrão de R3D_PROFILE é definido UMA vez só, junto das outras opções do rasterizador)
+// ---- PROFILER (R3D_PROFILE 1): prints on Serial, once per second, where each 3D frame's time goes ----
+// (the default value of R3D_PROFILE is defined only ONCE, with the other rasterizer options)
 #if R3D_PROFILE
-static std::atomic<int> gProfBands[2];          // faixas desenhadas por contexto (0 = task Lua, 1 = worker do núcleo 0)
-static uint32_t gProfPrepUs = 0;                // prepare(): frustum + sort dos meshlets (serial, só a task Lua)
-static uint32_t gProfClearUs = 0, gProfDrawUs = 0; // clear framebuffer/z vs desenho dos modelos (single-core)
+static std::atomic<int> gProfBands[2];          // bands drawn per context (0 = Lua task, 1 = core 0 worker)
+static uint32_t gProfPrepUs = 0;                // prepare(): frustum + meshlet sort (serial, Lua task only)
+static uint32_t gProfClearUs = 0, gProfDrawUs = 0; // framebuffer/z clear vs model drawing (single-core)
 #endif
 
-// ---- fase de SKINNING (antes das faixas) ----
-// Só entram os meshlets VISÍVEIS com vskin velho. Os 2 núcleos pegam blocos de SKIN_CHUNK itens (contador atômico, mesmo
-// balanceamento das faixas); o mestre só libera as faixas quando todos os itens terminaram. O worker age pelo ESTÁGIO, não
-// pela contagem de notificações: uma notificação atrasada/fundida nunca dessincroniza o protocolo.
+// ---- SKINNING phase (before the bands) ----
+// Only VISIBLE meshlets with stale vskin are included. Both cores take chunks of SKIN_CHUNK items (atomic counter, same
+// balancing as the bands); the master only releases the bands when all items are done. The worker acts on the STAGE, not
+// on the notification count: a late/merged notification never desynchronizes the protocol.
 #define SKIN_CHUNK 4
 enum { STAGE_IDLE = 0, STAGE_SKIN = 1, STAGE_BANDS = 2 };
 static std::atomic<int> gStage(STAGE_IDLE);
-static std::atomic<int> gSkinNext(1 << 28);   // começa FECHADO (>= qualquer total)
+static std::atomic<int> gSkinNext(1 << 28);   // starts CLOSED (>= any total)
 static std::atomic<int> gSkinDone(0);
 static std::atomic<int> gSkinTotal(0);
-static int gSkinOff[R3D_MAX_DRAW + 1];        // prefixo: item k pertence ao modelo j se gSkinOff[j] <= k < gSkinOff[j+1]
+static int gSkinOff[R3D_MAX_DRAW + 1];        // prefix: item k belongs to model j if gSkinOff[j] <= k < gSkinOff[j+1]
 
 static void skinRun() {
 #if !RENDER_DUALCORE
-  // Single-core path: sem atomic fetch-add nem chunking para o worker inexistente.
+  // Single-core path: no atomic fetch-add or chunking for the nonexistent worker.
   const int tot = gSkinTotal.load();
   int j = 0;
   for (int it = 0; it < tot; ++it) {
@@ -6736,7 +6795,7 @@ static void skinRun() {
 
 static void renderBands(int ctx) {
 #if !RENDER_DUALCORE
-  const int b = 0; // single-core: scheduler/atomics removidos do caminho do frame
+  const int b = 0; // single-core: scheduler/atomics removed from the frame path
   (void)ctx;
 #if R3D_PROFILE
   gProfBands[0]++;
@@ -6750,7 +6809,7 @@ static void renderBands(int ctx) {
 #endif
 #endif
 
-    // gJob só é lido DEPOIS de reivindicar uma faixa (o mestre publica gJob antes de zerar o contador)
+    // gJob is only read AFTER claiming a band (the master publishes gJob before zeroing the counter)
     Target T;
     T.W = HR_W; T.H = HR_H;
     T.y0 = (b * HR_H) / gBands;
@@ -6761,15 +6820,15 @@ static void renderBands(int ctx) {
     T.depthScale = gJob.depthScale;
     T.st = &gStat[ctx];
     T.hz = nullptr;
-    if (gOpt.hiz && gHizMem[ctx]) {       // Hi-Z desta faixa: começa inválido (z-buffer vazio) e só passa a valer depois de ter oclusores
+    if (gOpt.hiz && gHizMem[ctx]) {       // this band's Hi-Z: starts invalid (empty z-buffer) and only takes effect once there are occluders
       HiZ& H = gHiz[ctx];
       H.t = gHizMem[ctx]; H.tw = (HR_W + (1 << HIZ_SHIFT) - 1) >> HIZ_SHIFT;
       H.y0 = T.y0; H.y1 = T.y1; H.since = 0; H.hits = 0; H.valid = false;
-      if (H.refresh < HIZ_REFRESH) H.refresh = HIZ_REFRESH;   // adaptativo: persiste entre quadros
+      if (H.refresh < HIZ_REFRESH) H.refresh = HIZ_REFRESH;   // adaptive: persists across frames
       T.hz = &H;
     }
 
-    // clear separado no profiler para distinguir banda de memória de fill-rate.
+    // separate clear in the profiler to distinguish memory bandwidth from fill rate.
 #if R3D_PROFILE
     const int64_t tClear0 = esp_timer_get_time();
 #endif
@@ -6780,7 +6839,7 @@ static void renderBands(int ctx) {
     gProfClearUs += (uint32_t)(esp_timer_get_time() - tClear0);
     const int64_t tDraw0 = esp_timer_get_time();
 #endif
-    // modelos primeiro, céu por último: pixels do céu atrás de um modelo falham no z-test sem amostrar textura
+    // models first, sky last: sky pixels behind a model fail the z test without sampling texture
     for (int i = 0; i < gJob.n; ++i) gJob.model[i]->draw(gJob.mvp[i], T);
 #if R3D_PROFILE
     gProfDrawUs += (uint32_t)(esp_timer_get_time() - tDraw0);
@@ -6802,11 +6861,11 @@ static void rasterWorker(void*) {
       const int st = gStage.load();
       if (st == STAGE_SKIN) {
         skinRun();
-        while (gStage.load() == STAGE_SKIN) { __asm__ __volatile__("nop"); }   // o mestre libera as faixas quando o último bloco acabar
+        while (gStage.load() == STAGE_SKIN) { __asm__ __volatile__("nop"); }   // the master releases the bands when the last chunk is done
         continue;
       }
       if (st == STAGE_BANDS) renderBands(1);
-      break;                                                                    // STAGE_IDLE: notificação atrasada, nada a fazer
+      break;                                                                    // STAGE_IDLE: late notification, nothing to do
     }
   }
 }
@@ -6814,11 +6873,11 @@ static void rasterWorker(void*) {
 
 // renderScene replaced by r3dRenderTo
 
-// ---------------- blit (núcleo 0) ----------------
-// O LovyanGFX espera o DMA anterior terminar em BUSY-WAIT (laço apertado). Como o transporte de um quadro inteiro
-// dura ~30 ms (480*320*16 bits a 80 MHz), a tarefa de blit (prioridade 2) passava quase todo o tempo girando no núcleo 0
-// e o worker de raster (prioridade 1) quase nunca rodava. Agora o blit DORME num timer de alta resolução até um
-// pouquinho antes do fim estimado do DMA e só gira o restinho. A margem se auto-ajusta.
+// ---------------- blit (core 0) ----------------
+// LovyanGFX waits for the previous DMA in a BUSY-WAIT (tight loop). Since transferring a whole frame
+// takes ~30 ms (480*320*16 bits at 80 MHz), the blit task (priority 2) spent almost all its time spinning on core 0
+// and the raster worker (priority 1) hardly ever ran. Now the blit SLEEPS on a high-resolution timer until
+// slightly before the estimated end of the DMA and only spins the remainder. The margin self-adjusts.
 static TaskHandle_t gR3DBlitTask = nullptr;
 static esp_timer_handle_t gR3DBlitTimer = nullptr;
 static int gR3DBlitMarginUs = 250;
@@ -6836,17 +6895,17 @@ static inline void r3dBlitSleepUntil(int64_t deadlineUs) {
 #endif
 }
 
-// Escala 2x. Lê 2 pixels por vez (32 bits) e grava as duas linhas de saída no mesmo laço.
+// 2x scale. Reads 2 pixels at a time (32 bits) and writes both output rows in the same loop.
 static void HOT r3dBlitFrame(const uint16_t* src) {
   tft.startWrite();
   tft.setAddrWindow(0, 0, SCR_W, SCR_H);
   int cur = 0;
-  int64_t tPrev = 0, usPrev = 0;     // quando o DMA anterior começou / quanto ele deve durar
+  int64_t tPrev = 0, usPrev = 0;     // when the previous DMA started / how long it should take
   for (int y0 = 0; y0 < HR_H; y0 += CHUNK_HR) {
     const int rows = std::min(CHUNK_HR, HR_H - y0);
     uint32_t* out = (uint32_t*)dmaBuf[cur];
     for (int r = 0; r < rows; ++r) {
-      const uint32_t* s2 = (const uint32_t*)(src + (size_t)(y0 + r) * HR_W);   // HR_W par => alinhado a 4 bytes
+      const uint32_t* s2 = (const uint32_t*)(src + (size_t)(y0 + r) * HR_W);   // even HR_W => 4-byte aligned
       uint32_t* l0 = out + (size_t)(2*r) * HR_W;
       uint32_t* l1 = l0 + HR_W;
       for (int x = 0; x < HR_W / 2; ++x) {
@@ -6857,26 +6916,26 @@ static void HOT r3dBlitFrame(const uint16_t* src) {
         l1[2*x] = da; l1[2*x+1] = db;
       }
     }
-    if (tPrev) r3dBlitSleepUntil(tPrev + usPrev);       // dorme enquanto o DMA do bloco anterior corre
+    if (tPrev) r3dBlitSleepUntil(tPrev + usPrev);       // sleeps while the previous block's DMA runs
     const int64_t t1 = esp_timer_get_time();
     const int pixels = rows * 2 * SCR_W;
-    tft.writePixelsDMA((const lgfx::swap565_t*)dmaBuf[cur], pixels);   // (espera o resto do bloco anterior)
+    tft.writePixelsDMA((const lgfx::swap565_t*)dmaBuf[cur], pixels);   // (waits for the rest of the previous block)
     const int64_t t2 = esp_timer_get_time();
-    if (tPrev) {                                      // auto-ajuste da margem de despertar
+    if (tPrev) {                                      // self-adjusts the wake margin
       const int64_t blocked = t2 - t1;
-      if (blocked < 40)       { if (gR3DBlitMarginUs < 1200) gR3DBlitMarginUs += 100; }   // acordou tarde: SPI ficou ocioso
-      else if (blocked > 450) { if (gR3DBlitMarginUs > 120)  gR3DBlitMarginUs -= 30;  }   // acordou cedo demais: girando à toa
+      if (blocked < 40)       { if (gR3DBlitMarginUs < 1200) gR3DBlitMarginUs += 100; }   // woke up late: SPI sat idle
+      else if (blocked > 450) { if (gR3DBlitMarginUs > 120)  gR3DBlitMarginUs -= 30;  }   // woke up too early: spinning for nothing
     }
     tPrev = t2;
-    usPrev = ((int64_t)pixels * 16 * 1000000) / SPI_WRITE_HZ;      // 16 bits por pixel
+    usPrev = ((int64_t)pixels * 16 * 1000000) / SPI_WRITE_HZ;      // 16 bits per pixel
     cur ^= 1;
   }
-  if (tPrev) r3dBlitSleepUntil(tPrev + usPrev);          // idem pro último bloco; o waitDMA() do chamador gira o resto
+  if (tPrev) r3dBlitSleepUntil(tPrev + usPrev);          // same for the last block; the caller's waitDMA() spins the rest
 }
 
-// ---- overlay de FPS desenhado NO quadro (fonte 3x5), em vez de tft.print() entre quadros ----
-// tft.print() depois de cada quadro abria uma transação SPI própria (janela + 1 DMA/glifo): ~0,3-0,5 ms de barramento
-// parado por quadro, justo no gargalo (o SPI), e o texto piscava porque o quadro seguinte o sobrescrevia.
+// ---- FPS overlay drawn ON the frame (3x5 font), instead of tft.print() between frames ----
+// tft.print() after each frame opened its own SPI transaction (window + 1 DMA/glyph): ~0.3-0.5 ms of idle bus
+// per frame, right at the bottleneck (SPI), and the text flickered because the next frame overwrote it.
 #if R3D_FPS_OVERLAY
 static const uint8_t GLY[16][5] = {
   {7,5,5,5,7},{2,6,2,2,7},{7,1,7,4,7},{7,1,7,1,7},{5,5,7,1,1},{7,4,7,1,7},{7,4,7,5,7},{7,1,1,1,1},{7,5,7,5,7},{7,5,7,1,7},  // 0-9
@@ -6886,7 +6945,7 @@ static void drawFpsOverlay(uint16_t* buf, const char* s) {
   int n = 0;
   while (s[n] && n < 14) ++n;
   if (n == 0 || (n * 4 + 3) > HR_W || HR_H < 9) return;
-  for (int y = 0; y < 7; ++y) memset(buf + (size_t)(1 + y) * HR_W + 1, 0, (size_t)(n * 4 + 1) * 2);   // fundo preto
+  for (int y = 0; y < 7; ++y) memset(buf + (size_t)(1 + y) * HR_W + 1, 0, (size_t)(n * 4 + 1) * 2);   // black background
   int px = 2;
   for (int i = 0; i < n; ++i, px += 4) {
     const char ch = s[i];
@@ -6908,19 +6967,19 @@ static void r3dBlitTask(void*) {
   esp_timer_create_args_t ta = {};
   ta.callback = r3dBlitTimerCb;
   ta.name = "blit3d";
-  if (esp_timer_create(&ta, &gR3DBlitTimer) != ESP_OK) gR3DBlitTimer = nullptr;   // sem timer => volta ao busy-wait
+  if (esp_timer_create(&ta, &gR3DBlitTimer) != ESP_OK) gR3DBlitTimer = nullptr;   // no timer => back to busy-wait
 #endif
   uint32_t frames = 0;
   unsigned long t0 = millis();
   for (;;) {
     int idx;
     xQueueReceive(fullQ, &idx, portMAX_DELAY);
-    xSemaphoreTake(gPresentMutex, portMAX_DELAY);   // o painel e dividido com o motor de tela 2D e o kernel
+    xSemaphoreTake(gPresentMutex, portMAX_DELAY);   // the panel is shared with the 2D screen engine and the kernel
 #if R3D_FPS_OVERLAY
-    drawFpsOverlay(colorBuf[idx], gFpsTxt);      // o buffer é nosso até devolvermos em freeQ
+    drawFpsOverlay(colorBuf[idx], gFpsTxt);      // the buffer is ours until we return it to freeQ
 #endif
     r3dBlitFrame(colorBuf[idx]);
-    xQueueSend(freeQ, &idx, portMAX_DELAY);      // r3dBlitFrame já copiou tudo p/ os buffers de DMA: o Lua pode reusar o quadro
+    xQueueSend(freeQ, &idx, portMAX_DELAY);      // r3dBlitFrame has already copied everything to the DMA buffers: Lua can reuse the frame
     tft.waitDMA();
     tft.endWrite();
     xSemaphoreGive(gPresentMutex);
@@ -6931,7 +6990,7 @@ static void r3dBlitTask(void*) {
     if (now - t0 >= 1000) {
       gShownFps = frames * 1000.0f / (now - t0);
 #if R3D_FPS_OVERLAY
-      snprintf(gFpsTxt, sizeof(gFpsTxt), "FPS:%.1f", (double)gShownFps);   // formata 1x por segundo, não por quadro
+      snprintf(gFpsTxt, sizeof(gFpsTxt), "FPS:%.1f", (double)gShownFps);   // formats once per second, not per frame
 #endif
       frames = 0; t0 = now;
     }
@@ -6944,9 +7003,9 @@ static void r3dBlitTask(void*) {
 
 // ---- R3D public control API (called from Lua bindings) ----
 static bool gR3DReady = false;
-static bool gR3DAsync = false;      // true = 2 buffers de cor + tarefa de blit 3D (raster do quadro N+1 durante o SPI do N)
-static int  gR3DHeld = -1;         // buffer de cor 3D com o Lua (Render3D(false) ainda sem Composite3DToFrame)
-static int  gR3DLast = 0;           // buffer de cor do ÚLTIMO quadro renderizado (Composite3DToFrame lê daqui)
+static bool gR3DAsync = false;      // true = 2 color buffers + 3D blit task (raster of frame N+1 during the SPI of N)
+static int  gR3DHeld = -1;         // 3D color buffer held by Lua (Render3D(false) not yet followed by Composite3DToFrame)
+static int  gR3DLast = 0;           // color buffer of the LAST rendered frame (Composite3DToFrame reads from here)
 static Model* gR3DQueue[R3D_MAX_DRAW];
 static int gR3DQueueN = 0;
 
@@ -6958,20 +7017,20 @@ static const uint16_t* r3dLayerPtr(int idx, int* w, int* h) {
   *w = HR_W; *h = HR_H;
   return colorBuf[idx];
 }
-// devolve ao pool o buffer que o Lua segurou sem usar (Render3D(false) sem Composite3DToFrame)
+// returns to the pool the buffer Lua held without using (Render3D(false) without Composite3DToFrame)
 static void r3dDropHeld() {
   if (gR3DHeld >= 0) { r3dReleaseBuf(gR3DHeld); gR3DHeld = -1; }
 }
-// um app novo não pode herdar buffers presos pelo anterior
+// a new app must not inherit buffers held by the previous one
 static void r3dResetLayers() {
   r3dDropHeld();
   if (gLayerSrcIdx >= 0) { r3dReleaseBuf(gLayerSrcIdx); gLayerSrcIdx = -1; }
   gLastLayerIdx = -1;
 }
 
-static bool gR3DOwnDma = false;    // dmaBuf[] é nosso (não é o par gDmaBuf do motor 2D) => liberar no shutdown
+static bool gR3DOwnDma = false;    // dmaBuf[] is ours (not the 2D engine's gDmaBuf pair) => free on shutdown
 
-// Buffer "quente" do 3D: internal RAM se sobrar R3D_INTERNAL_RESERVE depois dele (e houver bloco contíguo), senão PSRAM.
+// "Hot" 3D buffer: internal RAM if R3D_INTERNAL_RESERVE remains after it (and there is a contiguous block), otherwise PSRAM.
 static void* r3dAllocBuf(size_t bytes, const char* name, size_t reserve) {
   void* p = nullptr;
   const char* where = "internal RAM";
@@ -6982,7 +7041,7 @@ static void* r3dAllocBuf(size_t bytes, const char* name, size_t reserve) {
     p = heap_caps_malloc(bytes, caps);
 #endif
   if (!p) { p = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT); where = "PSRAM"; }
-  Serial.printf("  %-14s %7u B -> %s\n", name, (unsigned)bytes, p ? where : "FALHOU!");
+  Serial.printf("  %-14s %7u B -> %s\n", name, (unsigned)bytes, p ? where : "FAILED!");
   return p;
 }
 
@@ -7021,8 +7080,8 @@ static bool r3dInit(int renderDiv, bool dualCore) {
   const size_t total = (size_t)HR_W * HR_H;
   const size_t dmaBytes = (size_t)CHUNK_HR * 2 * SCR_W * 2;
   // DMA scratch must be internal. z / colors are the "hot" buffers (touched per pixel): they go to INTERNAL RAM when it fits.
-  // Os blocos de DMA do motor de tela 2D (mesmo tamanho, internal RAM) servem aqui também: o acesso ao painel já é
-  // serializado por gPresentMutex, então não precisa de mais 30 KB de internal RAM.
+  // The 2D screen engine's DMA blocks (same size, internal RAM) work here too: panel access is already
+  // serialized by gPresentMutex, so another 30 KB of internal RAM isn't needed.
   gR3DOwnDma = false;
   if (gDmaBuf[0] && gDmaBuf[1] && dmaBytes <= (size_t)DMA_CHUNK_PIXELS * 2) {
     dmaBuf[0] = gDmaBuf[0];
@@ -7035,17 +7094,17 @@ static bool r3dInit(int renderDiv, bool dualCore) {
   Serial.printf("[R3D] internal RAM before buffers: free=%u largest block=%u\n",
                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
-  // Prioridade de internal RAM: z-buffer (lê + escreve por pixel) > cor A > cor B (2o quadro do blit assíncrono).
-  // Cada um cai sozinho para a PSRAM se não couber.
+  // Internal RAM priority: z-buffer (read + write per pixel) > color A > color B (2nd frame of the async blit).
+  // Each one falls back to PSRAM on its own if it doesn't fit.
   zBuf        = (uint16_t*)r3dAllocBuf(total * 2, "r3d zbuffer", R3D_Z_RESERVE);
   colorBuf[0] = (uint16_t*)r3dAllocBuf(total * 2, "r3d color A", R3D_COLORA_RESERVE);
-  colorBuf[1] = (uint16_t*)r3dAllocBuf(total * 2, "r3d color B", R3D_INTERNAL_RESERVE);   // 2o quadro: permite o blit assíncrono
-  if (!colorBuf[1]) colorBuf[1] = colorBuf[0];   // sem memória: cai no caminho síncrono (1 buffer)
+  colorBuf[1] = (uint16_t*)r3dAllocBuf(total * 2, "r3d color B", R3D_INTERNAL_RESERVE);   // 2nd frame: enables the async blit
+  if (!colorBuf[1]) colorBuf[1] = colorBuf[0];   // no memory: falls back to the synchronous path (1 buffer)
 #if OPT_HIZ
-  {   // Hi-Z somente se explicitamente compilado; padrão OFF para este renderer
+  {   // Hi-Z only if explicitly compiled; default OFF for this renderer
     const size_t hizBytes = (size_t)((HR_W + 7) >> HIZ_SHIFT) * (size_t)(((HR_H + 7) >> HIZ_SHIFT) + 1) * 2;
     for (int i = 0; i < 2; ++i) gHizMem[i] = (uint16_t*)heap_caps_malloc(hizBytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    Serial.printf("  %-14s %7u B x2 -> %s\n", "r3d hi-z", (unsigned)hizBytes, (gHizMem[0] && gHizMem[1]) ? "internal RAM" : "FALHOU (Hi-Z off)");
+    Serial.printf("  %-14s %7u B x2 -> %s\n", "r3d hi-z", (unsigned)hizBytes, (gHizMem[0] && gHizMem[1]) ? "internal RAM" : "FAILED (Hi-Z off)");
     if (!gHizMem[0] || !gHizMem[1]) { for (int i = 0; i < 2; ++i) { if (gHizMem[i]) heap_caps_free(gHizMem[i]); gHizMem[i] = nullptr; } }
   }
 #else
@@ -7092,8 +7151,8 @@ static bool r3dInit(int renderDiv, bool dualCore) {
   return true;
 }
 
-// Devolve ao heap tudo que r3dInit pegou (z + 2 cores ~225 KB, stacks do blit/raster). Chamado quando o programa 3D sai:
-// um programa 2D (home, apps) não precisa deles e o Wi-Fi/BLE ganham internal RAM de volta. Um novo Init3DRenderer() recria tudo.
+// Returns to the heap everything r3dInit took (z + 2 colors ~225 KB, blit/raster stacks). Called when the 3D program exits:
+// a 2D program (home, apps) doesn't need them and Wi-Fi/BLE get internal RAM back. A new Init3DRenderer() recreates everything.
 static void r3dShutdown() {
 #if R3D_FREE_ON_EXIT
   if (!gR3DReady) return;
@@ -7101,12 +7160,12 @@ static void r3dShutdown() {
   while (gR3DPending.load() > 0 && (millis() - t0) < 500) vTaskDelay(1);
   if (gR3DPending.load() > 0) { Serial.println("[R3D] shutdown skipped: a frame is still in flight"); return; }
 
-  if (gPresentMutex) xSemaphoreTake(gPresentMutex, portMAX_DELAY);   // nenhum blit 2D/toast lendo as camadas 3D agora
+  if (gPresentMutex) xSemaphoreTake(gPresentMutex, portMAX_DELAY);   // no 2D/toast blit reading the 3D layers now
   gLastLayerIdx = -1;
   gLayerSrcIdx = -1;
   gLayerPrevShown = 0;
 
-  // tasks: ambas estão bloqueadas (fila / notificação) porque não há quadro em voo e o mestre só volta depois das faixas
+  // tasks: both are blocked (queue / notification) because there is no frame in flight and the master only returns after the bands
   if (gWorkerTask) { vTaskDelete(gWorkerTask); gWorkerTask = nullptr; }
   if (gR3DBlitTask) { vTaskDelete(gR3DBlitTask); gR3DBlitTask = nullptr; }
   if (gR3DBlitTimer) { esp_timer_stop(gR3DBlitTimer); esp_timer_delete(gR3DBlitTimer); gR3DBlitTimer = nullptr; }
@@ -7136,7 +7195,7 @@ static bool r3dQueueModel(Model* m) {
 // Renders queued models into colorBuf[idx], using current camera
 static void r3dRenderTo(uint16_t* color) {
   gMasterTask = xTaskGetCurrentTaskHandle();  // notify must reach the task that waits below
-  gSkinNext.store(1 << 28);                   // fecha a fase de skinning antes de mexer em gJob (worker atrasado não pega nada)
+  gSkinNext.store(1 << 28);                   // closes the skinning phase before touching gJob (a late worker grabs nothing)
   Mat4 view = camera.getViewMatrix();
   Mat4 proj = perspective(camera.fov, (float)HR_W/(float)HR_H, camera.nearZ, camera.farZ);
   Mat4 VP = matMul(proj, view);
@@ -7160,7 +7219,7 @@ static void r3dRenderTo(uint16_t* color) {
   gProfPrepUs += (uint32_t)(esp_timer_get_time() - tPrep0);
 #endif
 
-  // ---- fase de skinning: vskin dos meshlets visíveis cuja pose mudou (modelo repetido na fila conta uma vez só) ----
+  // ---- skinning phase: vskin of visible meshlets whose pose changed (a model repeated in the queue counts only once) ----
   int skinTot = 0;
   for (int i = 0; i < n; ++i) {
     gSkinOff[i] = skinTot;
@@ -7173,7 +7232,7 @@ static void r3dRenderTo(uint16_t* color) {
   gSkinDone.store(0);
   bool workerWoken = false;
   if (skinTot > 0) {
-    gSkinNext.store(0);                        // abre
+    gSkinNext.store(0);                        // open
 #if RENDER_DUALCORE
     if (gWorkerTask) {
       gStage.store(STAGE_SKIN);
@@ -7182,11 +7241,11 @@ static void r3dRenderTo(uint16_t* color) {
     }
 #endif
     skinRun();
-    if (workerWoken) while (gSkinDone.load() < skinTot) { __asm__ __volatile__("nop"); }   // espera o bloco que o worker ainda tem na mão
+    if (workerWoken) while (gSkinDone.load() < skinTot) { __asm__ __volatile__("nop"); }   // waits for the chunk the worker still holds
     gSkinNext.store(1 << 28);
   }
 
-  gBands = gWorkerTask ? RENDER_BANDS : 1;   // publicado antes de liberar o contador
+  gBands = gWorkerTask ? RENDER_BANDS : 1;   // published before releasing the counter
   gBandsDone.store(0);
   gNextBand.store(0);
   gStage.store(STAGE_BANDS);
@@ -7223,11 +7282,11 @@ static void r3dPresent(uint16_t* color) {
 // ---- Model3D userdata: owns a heap Model* so large object is not on Lua stack ----
 struct LuaModel3D {
   Model* model;
-  Model* inst[R3D_MAX_INSTANCES];   // instâncias criadas com :createInstance() (índice Lua 0-based = índice aqui)
+  Model* inst[R3D_MAX_INSTANCES];   // instances created with :createInstance() (0-based Lua index = index here)
   int instCount;
 };
 
-// model.instances[i] -> referência a uma instância (mantém o Model3D dono vivo via uservalue)
+// model.instances[i] -> reference to an instance (keeps the owner Model3D alive via uservalue)
 struct LuaModelInst {
   LuaModel3D* parent;
   int index;
@@ -7254,7 +7313,7 @@ LuaModel3D* checkModel3D(lua_State* L, int idx) {
   return (LuaModel3D*)luaL_checkudata(L, idx, LUA_MODEL3D_MT);
 }
 
-// Aceita um Model3D OU uma instância (os mesmos métodos servem pros dois)
+// Accepts a Model3D OR an instance (the same methods serve both)
 Model* checkModelPtr(lua_State* L, int idx) {
   LuaModelInst* r = (LuaModelInst*)luaL_testudata(L, idx, LUA_MODEL3D_INST_MT);
   if (r) {
@@ -7267,8 +7326,8 @@ Model* checkModelPtr(lua_State* L, int idx) {
   return u->model;
 }
 
-// Libera todas as instâncias de um Model3D (tem que acontecer antes de descarregar/recarregar o modelo-base,
-// porque elas apontam pros dados dele). Também tira da fila de desenho qualquer uma que ficou lá.
+// Frees all instances of a Model3D (must happen before unloading/reloading the base model,
+// because they point to its data). Also removes from the draw queue any that remained there.
 static void model3dDestroyInstances(LuaModel3D* u) {
   for (int i = 0; i < u->instCount; ++i) {
     Model* m = u->inst[i];
@@ -7284,7 +7343,7 @@ static void model3dDestroyInstances(LuaModel3D* u) {
   u->instCount = 0;
 }
 
-// Quem recebe a operação: uma instância => só ela; Model3D com instâncias => todas; Model3D sem instâncias => o próprio.
+// Who receives the operation: an instance => only it; Model3D with instances => all; Model3D without instances => itself.
 static int model3dTargets(lua_State* L, int idx, Model** out) {
   if (luaL_testudata(L, idx, LUA_MODEL3D_INST_MT)) { out[0] = checkModelPtr(L, idx); return 1; }
   LuaModel3D* u = checkModel3D(L, idx);
@@ -7298,7 +7357,7 @@ static int model3dTargets(lua_State* L, int idx, Model** out) {
   return 1;
 }
 
-// {x, y, z} -> Vec3 (campos ausentes ficam como estão em `v`)
+// {x, y, z} -> Vec3 (missing fields stay as they are in `v`)
 static void model3dReadVec3(lua_State* L, int idx, Vec3& v) {
   luaL_checktype(L, idx, LUA_TTABLE);
   float* c[3] = { &v.x, &v.y, &v.z };
@@ -7315,7 +7374,7 @@ static void model3dPushInstanceRef(lua_State* L, int parentIdx, int index) {
   r->parent = (LuaModel3D*)lua_touserdata(L, parentIdx);
   r->index = index;
   lua_pushvalue(L, parentIdx);
-  lua_setiuservalue(L, -2, 1);          // a instância mantém o Model3D dono vivo
+  lua_setiuservalue(L, -2, 1);          // the instance keeps the owner Model3D alive
   luaL_setmetatable(L, LUA_MODEL3D_INST_MT);
 }
 
@@ -7358,7 +7417,7 @@ int l_model3d_load(lua_State* L) {
     if (!mem) return luaL_error(L, "Model3D: out of memory");
     u->model = new (mem) Model();
   }
-  model3dDestroyInstances(u);            // instâncias apontam pros dados do modelo antigo
+  model3dDestroyInstances(u);            // instances point to the old model's data
   Serial.printf("[R3D] loading %s ...\n", path);
   if (gPresentMutex) xSemaphoreTake(gPresentMutex, portMAX_DELAY);
   pinMode(10, OUTPUT);
@@ -7457,7 +7516,7 @@ int l_model3d_getScale(lua_State* L) {
 }
 
 // setCull("none"|"pos"|"neg") or integer 0/1/-1
-// Num Model3D com instâncias vale pra TODAS; numa instância (model.instances[i]) vale só pra ela.
+// On a Model3D with instances it applies to ALL; on an instance (model.instances[i]) it applies only to it.
 int l_model3d_setCull(lua_State* L) {
   Model* t[R3D_MAX_INSTANCES + 1];
   const int n = model3dTargets(L, 1, t);
@@ -7471,29 +7530,29 @@ int l_model3d_setCull(lua_State* L) {
   } else {
     cull = (int)luaL_checkinteger(L, 2);
   }
-  // o modelo-base também guarda o valor: instâncias criadas depois herdam
+  // the base model also stores the value: instances created later inherit it
   if (!luaL_testudata(L, 1, LUA_MODEL3D_INST_MT)) checkModelPtr(L, 1)->cull = cull;
   for (int i = 0; i < n; ++i) t[i]->cull = cull;
   return 0;
 }
 
-// SetFiltering(true|false): SEM EFEITO desde o bake. O filtro agora está gravado na própria textura (a original é apagada no load),
-// então não dá mais pra ligar/desligar em tempo real. Mantida só para scripts antigos não quebrarem. Para desligar: TEX_FILTER 0.
+// SetFiltering(true|false): NO EFFECT since the bake. The filter is now stored in the texture itself (the original is deleted on load),
+// so it can no longer be toggled in real time. Kept only so old scripts don't break. To disable: TEX_FILTER 0.
 int l_model3d_setFiltering(lua_State* L) {
   Model* t[R3D_MAX_INSTANCES + 1];
   const int n = model3dTargets(L, 1, t);
   luaL_checktype(L, 2, LUA_TBOOLEAN);
   const bool on = lua_toboolean(L, 2) != 0;
-  // o modelo-base também guarda o valor: instâncias criadas depois herdam
+  // the base model also stores the value: instances created later inherit it
   if (!luaL_testudata(L, 1, LUA_MODEL3D_INST_MT)) checkModelPtr(L, 1)->filtering = on;
   for (int i = 0; i < n; ++i) t[i]->filtering = on;
   return 0;
 }
 
-// setDoubleSided(true|false): vale pro MODELO inteiro (base + todas as instâncias, mesmo se chamado numa instância).
-//   false (padrão) = tudo de face única: o culling de setCull() vale pra todos os meshlets, ignorando o flag dupla-face do arquivo.
-//   true           = meshlets que o arquivo marca como dupla-face (folhagem, planos) voltam a ser desenhados dos dois lados.
-// Sem argumento só consulta. Devolve o valor ANTERIOR.
+// setDoubleSided(true|false): applies to the WHOLE model (base + all instances, even if called on an instance).
+//   false (default) = everything single-sided: setCull() culling applies to all meshlets, ignoring the file's double-sided flag.
+//   true           = meshlets the file marks as double-sided (foliage, planes) are drawn on both sides again.
+// Without an argument it only queries. Returns the PREVIOUS value.
 int l_model3d_setDoubleSided(lua_State* L) {
   Model* m = checkModelPtr(L, 1);
   Model* b = m->baseOf ? m->baseOf : m;
@@ -7539,7 +7598,7 @@ int l_model3d_updateAnim(lua_State* L) {
   return 0;
 }
 
-// true se alguma (instância) estiver tocando
+// true if any (instance) is playing
 int l_model3d_isPlaying(lua_State* L) {
   Model* t[R3D_MAX_INSTANCES + 1];
   const int n = model3dTargets(L, 1, t);
@@ -7582,12 +7641,12 @@ int l_model3d_skinned(lua_State* L) {
 }
 
 // Queues model for the next Render3D()
-// Num Model3D com instâncias desenha todas as visíveis; numa instância desenha só ela (se visível).
+// On a Model3D with instances draws all visible ones; on an instance draws only it (if visible).
 int l_model3d_draw(lua_State* L) {
   Model* t[R3D_MAX_INSTANCES + 1];
   const int n = model3dTargets(L, 1, t);
   if (!gR3DReady) return luaL_error(L, "Init3DRenderer() first");
-  // Model3D sem nenhuma instância não desenha nada (o modelo-base só guarda os dados compartilhados)
+  // A Model3D with no instance draws nothing (the base model only holds the shared data)
   LuaModel3D* owner = (LuaModel3D*)luaL_testudata(L, 1, LUA_MODEL3D_MT);
   if (owner && owner->instCount == 0) {
     lua_pushboolean(L, 0);
@@ -7602,9 +7661,9 @@ int l_model3d_draw(lua_State* L) {
 }
 
 // model:createInstance(position, scale) -> instance
-//   position = {x, y, z}  (padrão: posição do modelo-base)
-//   scale    = {sx, sy, sz} ou um número (escala uniforme)  (padrão: escala do modelo-base)
-// A instância herda o cull do modelo-base. Acesso: model.instances[0], model.instances[1], ... (#model.instances = quantidade)
+//   position = {x, y, z}  (default: base model position)
+//   scale    = {sx, sy, sz} or a number (uniform scale)  (default: base model scale)
+// The instance inherits the base model's cull. Access: model.instances[0], model.instances[1], ... (#model.instances = count)
 int l_model3d_createInstance(lua_State* L) {
   LuaModel3D* u = checkModel3D(L, 1);
   if (!u->model || !u->model->loaded()) return luaL_error(L, "createInstance: model not loaded");
@@ -7636,7 +7695,7 @@ int l_model3d_createInstance(lua_State* L) {
   return 1;
 }
 
-// model:clearInstances()  - remove todas as instâncias (o modelo-base continua carregado)
+// model:clearInstances()  - removes all instances (the base model stays loaded)
 int l_model3d_clearInstances(lua_State* L) {
   LuaModel3D* u = checkModel3D(L, 1);
   model3dDestroyInstances(u);
@@ -7650,18 +7709,18 @@ int l_model3d_getInstanceCount(lua_State* L) {
   return 1;
 }
 
-// ---- metamétodos ----
-// Model3D.__index: "instances" devolve a lista; o resto vem da tabela de métodos (upvalue 1)
+// ---- metamethods ----
+// Model3D.__index: "instances" returns the list; the rest comes from the methods table (upvalue 1)
 static int l_model3d_index(lua_State* L) {
   LuaModel3D* u = checkModel3D(L, 1);
   if (lua_type(L, 2) == LUA_TSTRING && strcmp(lua_tostring(L, 2), "instances") == 0) {
-    lua_getiuservalue(L, 1, 1);                 // lista em cache no próprio userdata
+    lua_getiuservalue(L, 1, 1);                 // list cached in the userdata itself
     if (lua_type(L, -1) != LUA_TUSERDATA) {
       lua_pop(L, 1);
       LuaInstList* l = (LuaInstList*)lua_newuserdatauv(L, sizeof(LuaInstList), 1);
       l->parent = u;
       lua_pushvalue(L, 1);
-      lua_setiuservalue(L, -2, 1);              // mantém o Model3D vivo (o ciclo é coletado normalmente pelo GC)
+      lua_setiuservalue(L, -2, 1);              // keeps the Model3D alive (the cycle is collected normally by the GC)
       luaL_setmetatable(L, LUA_MODEL3D_INSTLIST_MT);
       lua_pushvalue(L, -1);
       lua_setiuservalue(L, 1, 1);
@@ -7673,14 +7732,14 @@ static int l_model3d_index(lua_State* L) {
   return 1;
 }
 
-// instances[i] (0-based) -> instância | nil
+// instances[i] (0-based) -> instance | nil
 static int l_instlist_index(lua_State* L) {
   LuaInstList* l = (LuaInstList*)luaL_checkudata(L, 1, LUA_MODEL3D_INSTLIST_MT);
   if (lua_type(L, 2) == LUA_TNUMBER) {
     int isnum = 0;
     const lua_Integer i = lua_tointegerx(L, 2, &isnum);
     if (isnum && i >= 0 && i < l->parent->instCount && l->parent->inst[i]) {
-      // o userdata dono é o uservalue da lista
+      // the owner userdata is the list's uservalue
       lua_getiuservalue(L, 1, 1);
       model3dPushInstanceRef(L, -1, (int)i);
       return 1;
@@ -7697,7 +7756,7 @@ static int l_instlist_len(lua_State* L) {
   return 1;
 }
 
-// instance.isVisible / métodos
+// instance.isVisible / methods
 static int l_inst_index(lua_State* L) {
   Model* m = checkModelPtr(L, 1);
   if (lua_type(L, 2) == LUA_TSTRING && strcmp(lua_tostring(L, 2), "isVisible") == 0) {
@@ -7758,7 +7817,7 @@ void registerModel3D(lua_State* L) {
   lua_pushcclosure(L, l_model3d_index, 1);           // [mt, methods, index_fn]  (methods = upvalue)
   lua_setfield(L, -3, "__index");                    // mt.__index = index_fn -> [mt, methods]
 
-  // metatable das instâncias: mesmos métodos + propriedade isVisible
+  // instances metatable: same methods + isVisible property
   luaL_newmetatable(L, LUA_MODEL3D_INST_MT);         // [mt, methods, imt]
   lua_pushvalue(L, -2);                              // [mt, methods, imt, methods]
   lua_pushcclosure(L, l_inst_index, 1);              // [mt, methods, imt, fn]
@@ -7767,7 +7826,7 @@ void registerModel3D(lua_State* L) {
   lua_setfield(L, -2, "__newindex");
   lua_pop(L, 1);                                     // [mt, methods]
 
-  // metatable da lista model.instances
+  // metatable of the model.instances list
   luaL_newmetatable(L, LUA_MODEL3D_INSTLIST_MT);
   lua_pushcfunction(L, l_instlist_index);
   lua_setfield(L, -2, "__index");
@@ -7789,7 +7848,7 @@ void registerModel3D(lua_State* L) {
 // ---- Camera (singleton exposed as table of functions + optional userdata) ----
 int l_Init3DRenderer(lua_State* L) {
   int div = 2, bands = 6;
-  bool dual = false;  // single-core fixo: não dividir raster/skinning entre núcleos
+  bool dual = false;  // fixed single-core: don't split raster/skinning between cores
   if (lua_istable(L, 1)) {
     lua_getfield(L, 1, "renderDiv"); if (lua_isnumber(L, -1)) div = (int)lua_tointeger(L, -1); lua_pop(L, 1);
     lua_getfield(L, 1, "bands"); if (lua_isnumber(L, -1)) bands = (int)lua_tointeger(L, -1); lua_pop(L, 1);
@@ -7874,9 +7933,9 @@ int l_Begin3DFrame(lua_State* L) {
 }
 
 #if R3D_PROFILE
-// Acumula 1 quadro (pA = entrada do Render3D, pB = buffer obtido, pC = raster pronto) e imprime 1x por segundo. Vale p/ async e sync.
+// Accumulates 1 frame (pA = Render3D entry, pB = buffer obtained, pC = raster done) and prints once per second. Valid for async and sync.
 static void r3dProfFrame(int64_t pA, int64_t pB, int64_t pC) {
-  static int64_t pEndPrev = 0, pAcc[4] = {0, 0, 0, 0}, pT0 = 0;   // [0] lógica Lua entre quadros, [1] espera de buffer, [2] raster, [3] quadros
+  static int64_t pEndPrev = 0, pAcc[4] = {0, 0, 0, 0}, pT0 = 0;   // [0] Lua logic between frames, [1] buffer wait, [2] raster, [3] frames
   if (pEndPrev) pAcc[0] += pA - pEndPrev;
   pAcc[1] += pB - pA; pAcc[2] += pC - pB; pAcc[3]++;
   pEndPrev = pC;
@@ -7893,7 +7952,7 @@ static void r3dProfFrame(int64_t pA, int64_t pB, int64_t pC) {
     a.hizMl += gStat[i].hizMl; a.hizTri += gStat[i].hizTri; a.hizBuild += gStat[i].hizBuild;
     a.drawn += gStat[i].drawn; a.small += gStat[i].small;
   }
-  Serial.printf("[R3D OPT] por quadro: meshlets %.0f | modelo fora %.2f | frustum %.0f | cone %.0f | meshlet-faixas desenhados %.0f, hiz %.0f, pequenos %.0f | tri hiz %.0f | hiz builds %.0f\n",
+  Serial.printf("[R3D OPT] per frame: meshlets %.0f | model culled %.2f | frustum %.0f | cone %.0f | meshlet-bands drawn %.0f, hiz %.0f, small %.0f | tri hiz %.0f | hiz builds %.0f\n",
                 a.ml / n, a.model / n, a.frustum / n, a.cone / n, a.drawn / n, a.hizMl / n, a.small / n, a.hizTri / n, a.hizBuild / n);
   memset(gStat, 0, sizeof(gStat));
   pAcc[0] = pAcc[1] = pAcc[2] = pAcc[3] = 0; pT0 = pC; gProfPrepUs = gProfClearUs = gProfDrawUs = 0;
@@ -7910,8 +7969,8 @@ int l_Render3D(lua_State* L) {
 
   if (gR3DAsync) {
     r3dDropHeld();
-    // Pega um buffer de cor livre (se os 2 estão ocupados, o SPI é o gargalo e é aqui que o Lua espera),
-    // rasteriza nele e entrega pra tarefa de blit: o próximo quadro já começa a ser rasterizado durante o envio.
+    // Takes a free color buffer (if both are busy, SPI is the bottleneck and this is where Lua waits),
+    // rasterizes into it and hands it to the blit task: the next frame already starts rasterizing during the transfer.
     int idx = 0;
 #if R3D_PROFILE
     const int64_t pA = esp_timer_get_time();
@@ -7929,7 +7988,7 @@ int l_Render3D(lua_State* L) {
       gR3DPending++;
       xQueueSend(fullQ, &idx, portMAX_DELAY);
     } else {
-      gR3DHeld = idx;   // sem envio: fica com o Lua até o Composite3DToFrame (vira camada) ou o próximo Render3D
+      gR3DHeld = idx;   // no send: stays with Lua until Composite3DToFrame (becomes a layer) or the next Render3D
     }
     r3dQueueClear();
     return 0;
@@ -7961,34 +8020,34 @@ int l_Composite3DToFrame(lua_State* L) {
   if (!dst) return 0;
   const int dw = frame.width(), dh = frame.height();
 
-  // Caminho rápido: o 3D vira a camada de fundo do quadro, sem copiar nada (o motor de tela amplia no envio)
+  // Fast path: the 3D becomes the frame's background layer, copying nothing (the screen engine upscales on send)
   if (gR3DAsync && gR3DHeld >= 0 && HR_W * 2 == dw && HR_H * 2 == dh) {
-    if (gLayerSrcIdx >= 0) r3dReleaseBuf(gLayerSrcIdx);    // camada anterior que nunca chegou a ser enviada
+    if (gLayerSrcIdx >= 0) r3dReleaseBuf(gLayerSrcIdx);    // previous layer that never got sent
     gLayerSrcIdx = gR3DHeld;
     gR3DHeld = -1;
-    static uint32_t layerSerial = 0;                       // conteúdo muda a cada chamada => o diff nunca pula o quadro
+    static uint32_t layerSerial = 0;                       // content changes on every call => the diff never skips the frame
     if (gCmdN < CMD_MAX) {
       gCmdCur[gCmdN].h = hmix(0x33445202u, ++layerSerial);
       gCmdCur[gCmdN].r.x = 0; gCmdCur[gCmdN].r.y = 0; gCmdCur[gCmdN].r.w = (int16_t)dw; gCmdCur[gCmdN].r.h = (int16_t)dh;
       gCmdN++;
-    } else gCmdOverflow = true;                            // (não entra no dirty do HUD: o buffer 2D só guarda o HUD)
+    } else gCmdOverflow = true;                            // (doesn't go into the HUD dirty list: the 2D buffer only holds the HUD)
     return 0;
   }
 
   const uint16_t* src = colorBuf[gR3DLast];
 
-  // Assume RENDER_DIV==2: cada pixel interno vira um bloco 2x2. Cobre [0,cw) x [0,ch) por inteiro (opaco).
+  // Assumes RENDER_DIV==2: each internal pixel becomes a 2x2 block. Covers [0,cw) x [0,ch) entirely (opaque).
   const int cw = (HR_W * 2 < dw) ? HR_W * 2 : dw;
   const int ch = (HR_H * 2 < dh) ? HR_H * 2 : dh;
-  flushClearUnless(0, 0, cw, ch);          // opaco: se cobre a limpeza pendente, descarta; senão limpa ANTES (não apaga o 3D depois)
+  flushClearUnless(0, 0, cw, ch);          // opaque: if it covers the pending clear, discard it; otherwise clear BEFORE (don't erase the 3D afterwards)
 
-  const int cols = cw >> 1;                // pares completos de saída; cw ímpar => última coluna avulsa (abaixo)
+  const int cols = cw >> 1;                // complete output pairs; odd cw => last single column (below)
   for (int y = 0; y < HR_H && (y * 2) < dh; ++y) {
     const uint16_t* srow = src + (size_t)y * HR_W;
     uint16_t* d0 = dst + (size_t)(y * 2) * dw;
     uint16_t* d1 = d0 + dw;
     const bool two = (y * 2 + 1) < dh;
-    // dw par (480) => d0 e d1 alinhados a 4 bytes: 1 escrita de 32 bits por pixel interno (antes: 4 de 16 bits)
+    // even dw (480) => d0 and d1 4-byte aligned: 1 32-bit write per internal pixel (before: 4 of 16 bits)
     if ((dw & 1) == 0) {
       uint32_t* w0 = (uint32_t*)d0;
       uint32_t* w1 = (uint32_t*)d1;
@@ -8007,7 +8066,7 @@ int l_Composite3DToFrame(lua_State* L) {
     }
   }
 
-  // O conteúdo muda a cada chamada: hash único => o diff de comandos sempre reenvia o retângulo inteiro
+  // The content changes on every call: unique hash => the command diff always resends the whole rectangle
   static uint32_t compSerial = 0;
   cmdRecord(hmix(0x33445201u, ++compSerial), 0, 0, cw, ch);
   return 0;
@@ -8022,10 +8081,10 @@ static int r3d_lua_panic(lua_State* L) {
   return 0; // lua still aborts after this returns in some builds; we also abort explicitly
 }
 
-// Render3D_SetOpt(nome, ligado) -> valor anterior. Liga/desliga as otimizações em runtime (p/ comparar FPS e checar a imagem):
-//   "modelcull" AABB do modelo inteiro | "cone" backface em bloco | "hiz" oclusão por tile | "hiztri" Hi-Z por triângulo
-//   "hizspan" Hi-Z por linha | "farcull" plano far (cuidado com céu grande) | "smallcull" meshlets < 1 px (muda o visual)
-// Render3D_SetOpt(nome) sem 2º argumento só consulta.
+// Render3D_SetOpt(name, enabled) -> previous value. Toggles the optimizations at runtime (to compare FPS and check the image):
+//   "modelcull" whole-model AABB | "cone" block backface | "hiz" per-tile occlusion | "hiztri" per-triangle Hi-Z
+//   "hizspan" per-row Hi-Z | "farcull" far plane (careful with a large sky) | "smallcull" meshlets < 1 px (changes the look)
+// Render3D_SetOpt(name) without a 2nd argument only queries.
 int l_Render3DSetOpt(lua_State* L) {
   const char* n = luaL_checkstring(L, 1);
   bool* p = nullptr;
@@ -8036,12 +8095,12 @@ int l_Render3DSetOpt(lua_State* L) {
   else if (!strcmp(n, "hizspan"))   p = &gOpt.hizSpan;
   else if (!strcmp(n, "farcull"))   p = &gOpt.farCull;
   else if (!strcmp(n, "smallcull")) p = &gOpt.smallCull;
-  else return luaL_error(L, "opcao desconhecida '%s' (modelcull, cone, hiz, hiztri, hizspan, farcull, smallcull)", n);
+  else return luaL_error(L, "unknown option '%s' (modelcull, cone, hiz, hiztri, hizspan, farcull, smallcull)", n);
   const bool old = *p;
   if (!lua_isnoneornil(L, 2)) {
     const bool requested = lua_toboolean(L, 2) != 0;
-    // Hi-Z foi desativado nesta build: o profiler mostrou custo de reconstrução
-    // sem rejeição suficiente. Consultas continuam funcionando; tentar ligar não ativa.
+    // Hi-Z was disabled in this build: the profiler showed rebuild cost
+    // without enough rejection. Queries still work; trying to enable doesn't activate it.
     if (!strcmp(n, "hiz") || !strcmp(n, "hiztri") || !strcmp(n, "hizspan")) *p = false;
     else *p = requested;
   }
@@ -8049,13 +8108,13 @@ int l_Render3DSetOpt(lua_State* L) {
   return 1;
 }
 
-// Render3D_SetFilter([maxStep]) -> valor anterior. SEM EFEITO desde o bake (o filtro não é mais calculado em tempo real);
-// mantida só para scripts antigos não quebrarem.
+// Render3D_SetFilter([maxStep]) -> previous value. NO EFFECT since the bake (the filter is no longer computed in real time);
+// kept only so old scripts don't break.
 int l_Render3DSetFilter(lua_State* L) {
   const float old = (gFiltLim < 0) ? 0.0f : (float)gFiltLim / 65536.0f;
   if (!lua_isnoneornil(L, 1)) {
     const float m = (float)luaL_checknumber(L, 1);
-    gFiltLim = (m <= 0.0f) ? -1 : (int32_t)(m * 65536.0f);   // -1: nenhum |du| passa no teste => nunca filtra
+    gFiltLim = (m <= 0.0f) ? -1 : (int32_t)(m * 65536.0f);   // -1: no |du| passes the test => never filters
   }
   lua_pushnumber(L, old);
   return 1;
@@ -8177,20 +8236,20 @@ void registerApis(lua_State* L) {
   Serial.println("[LUA] registered R3D"); Serial.flush();
 }
 
-// ===== DESCARGA COMPLETA DO PROGRAMA =====
-// lua_close() destrói tudo que vive DENTRO da VM: variáveis, tabelas, closures, e (via __gc) Sprite, Font, Model3D com
-// todas as instâncias e arquivos abertos. Esta função limpa o que o programa deixou FORA da VM, no kernel, pro próximo
-// programa começar como depois de um boot. Roda na task Lua, DEPOIS do lua_close().
+// ===== COMPLETE PROGRAM UNLOAD =====
+// lua_close() destroys everything that lives INSIDE the VM: variables, tables, closures, and (via __gc) Sprite, Font, Model3D with
+// all instances and open files. This function cleans up what the program left OUTSIDE the VM, in the kernel, so the next
+// program starts as after a boot. Runs in the Lua task, AFTER lua_close().
 static void programUnloadKernelState() {
-  // --- 3D: fila de modelos, buffers de cor presos / camada pendente e câmera ---
+  // --- 3D: model queue, held color buffers / pending layer and camera ---
   r3dQueueClear();
   r3dResetLayers();
   r3dShutdown();
   camera = Camera();
 
-  // --- Tela 2D: buffers de quadro pretos e todo o rastreio de retângulos sujos / diff de comandos zerado ---
-  // (o diff compara hashes de comandos, e o hash de Font usa o ponteiro dos dados: um Font novo pode cair no endereço
-  //  de um antigo; zerar o rastreio garante que nada do programa anterior seja reaproveitado)
+  // --- 2D screen: black frame buffers and all dirty-rect / command diff tracking reset ---
+  // (the diff compares command hashes, and Font's hash uses the data pointer: a new Font may land at the address
+  //  of an old one; resetting the tracking guarantees nothing from the previous program is reused)
   if (gPresentMutex) xSemaphoreTake(gPresentMutex, portMAX_DELAY);
   for (int i = 0; i < 2; ++i) {
     LGFX_Sprite* b = frameBufs[i];
@@ -8207,17 +8266,17 @@ static void programUnloadKernelState() {
   gClearedSinceUpdate = false;
   gLayerPrevShown = 0;
   gLastShownIdx = -1;
-  frameEverPushed = false;     // o 1º update do próximo programa manda a tela inteira
+  frameEverPushed = false;     // the next program's 1st update sends the whole screen
   if (gPresentMutex) xSemaphoreGive(gPresentMutex);
 
-  // --- Teclado: configuração do programa anterior não vale pro próximo ---
+  // --- Keyboard: the previous program's configuration doesn't apply to the next one ---
   kbDelayMs = KB_DEFAULT_DELAY_MS;
   kbTimerStarted = false;
   kbLastAcceptMs = 0;
   kbLayer = 0;
   kbCapsLock = false;
 
-  // Espera soltar as teclas: a que causou a troca (HOME, ENTER...) não pode vazar pro programa novo
+  // Waits for the keys to be released: the one that caused the switch (HOME, ENTER...) must not leak into the new program
   bool m[KB_ROWS][KB_COLS];
   const uint32_t t0 = millis();
   while ((millis() - t0) < 1000) {
@@ -8230,12 +8289,12 @@ static void programUnloadKernelState() {
   }
 }
 
-// ===== Task Lua (Core 1) =====
-// Roda UM programa Lua numa VM própria. Retorna true se o programa pediu OS_StartProgram() (aí a task
-// destrói a VM e chama de novo com o novo caminho), false se a task deve terminar.
+// ===== Lua Task (Core 1) =====
+// Runs ONE Lua program in its own VM. Returns true if the program called OS_StartProgram() (then the task
+// destroys the VM and calls again with the new path), false if the task should end.
 static bool runLuaProgram(const char* scriptPath) {
   luaHeapUsed = 0;
-  gFrameIntervalUs = 0;        // cada VM Lua nova começa com framerate ilimitado
+  gFrameIntervalUs = 0;        // each new Lua VM starts with unlimited framerate
   gLastFrameStartUs = 0;
 
   Serial.println("[LUA] Starting lua_newstate..."); Serial.flush();
@@ -8281,9 +8340,9 @@ static bool runLuaProgram(const char* scriptPath) {
   luaTaskHandle = xTaskGetCurrentTaskHandle();
   luaTaskAlive = true;
 
-  // EXECUTA ANTES DE DAR FREE
+  // RUNS BEFORE FREEING
   if (luaL_dostring(L, buffer) != LUA_OK) {
-    if (!gNextProgramReq) {   // troca de programa também sai como "erro": não é falha de verdade
+    if (!gNextProgramReq) {   // a program switch also exits as an "error": it isn't a real failure
       Serial.printf("LUA ERROR: %s\n", lua_tostring(L, -1));
       Serial.flush();
     }
@@ -8293,7 +8352,7 @@ static bool runLuaProgram(const char* scriptPath) {
   gCurrentIsHome = false;
   free(buffer);
 
-  // LOOP (programa terminou sozinho: a VM fica viva até alguém pedir exit ou trocar de programa)
+  // LOOP (the program ended on its own: the VM stays alive until someone asks to exit or switch programs)
   while (!luaRequestExit && !gNextProgramReq) {
     vTaskDelay(10 / portTICK_PERIOD_MS);
   }
@@ -8308,12 +8367,12 @@ static bool runLuaProgram(const char* scriptPath) {
   const uint32_t psramBefore = (uint32_t)ESP.getFreePsram();
   const uint32_t heapBefore  = (uint32_t)ESP.getFreeHeap();
 
-  // Antes de destruir a VM: nada de modelo na fila 3D e nenhum quadro em voo usando os buffers
+  // Before destroying the VM: no model in the 3D queue and no frame in flight using the buffers
   r3dQueueClear();
   displayWaitIdle();
 
-  lua_close(L);                 // roda os __gc (Model3D, sprites, fontes...) e devolve a memória da VM
-  programUnloadKernelState();   // zera o que o programa deixou fora da VM (3D, tela, teclado)
+  lua_close(L);                 // runs the __gc methods (Model3D, sprites, fonts...) and returns the VM memory
+  programUnloadKernelState();   // clears what the program left outside the VM (3D, screen, keyboard)
 
   Serial.printf("[LUA] VM Shutdown: lua heap residual=%u, psram %u -> %u, heap %u -> %u\n",
                 (unsigned)luaHeapUsed, (unsigned)psramBefore, (unsigned)ESP.getFreePsram(),
@@ -8332,18 +8391,31 @@ void taskLuaApp(void* arg) {
 
   gNextProgramReq = false;
   for (;;) {
+    if (strcmp(path, OTA_SENTINEL) == 0) {   // the previous VM has already been destroyed and the PSRAM returned
+      gOtaVmClosed = true;
+      while (!gNextProgramReq) {                  // OTA: never reached (ends in restart); check: the kernel requests HOME
+        if (otaLuaRunReq) { otaCheckRun(); otaLuaRunReq = false; }
+        vTaskDelay(pdMS_TO_TICKS(20));
+      }
+      portENTER_CRITICAL(&gProgMux);
+      strlcpy(path, gNextProgramPath, sizeof(path));
+      gNextProgramReq = false;
+      portEXIT_CRITICAL(&gProgMux);
+      gOtaVmClosed = false;
+      continue;
+    }
     gCurrentIsHome = (strcmp(path, HOME_PROGRAM_PATH) == 0);
     const bool switching = runLuaProgram(path);
     gCurrentIsHome = false;
 
     if (!switching) {
-      // Programa terminou (endProgram) ou não conseguiu subir. A task NÃO morre: continua viva esperando um pedido
-      // (HOME), senão o kernel não teria como voltar pro sys.lua.
+      // The program ended (endProgram) or failed to start. The task does NOT die: it stays alive waiting for a request
+      // (HOME), otherwise the kernel would have no way back to sys.lua.
       Serial.println("[LUA] no program running, waiting for HOME");
       while (!gNextProgramReq) vTaskDelay(pdMS_TO_TICKS(20));
     }
 
-    // troca de programa: pega o novo caminho e sobe uma VM nova
+    // program switch: takes the new path and starts a new VM
     portENTER_CRITICAL(&gProgMux);
     strlcpy(path, gNextProgramPath, sizeof(path));
     gNextProgramReq = false;
@@ -8375,6 +8447,465 @@ void taskDrawBootImages(void* arg) {
   vTaskDelete(bootTaskHandle);
 }
 
+// ===================================================================================================
+// OTA via GitHub Releases
+// wifiTask -> otaCheckTask (finds a newer release) -> Y/N popup -> kernel closes the Lua VM and takes the display ->
+// otaWorker downloads to /update on the SD, writes the flash and restarts -> on the next boot otaBootApply() extracts the zip.
+// ===================================================================================================
+
+// "v0.5.13" / "ALPHA 0.5.13" / "0.5.13" -> numero comparavel
+static long otaVer(const char* s) {
+  while (*s && (*s < '0' || *s > '9')) s++;
+  int a = 0, b = 0, c = 0;
+  sscanf(s, "%d.%d.%d", &a, &b, &c);
+  return a * 1000000L + b * 1000L + c;
+}
+
+// HTTP destination: buffer (JSON) or SD file. Global (not a parameter) so it doesn't depend on a type
+// declared before the prototypes the IDE generates.
+struct OtaSink { uint8_t* buf; size_t cap, len; File* file; size_t total; int p0, p1; bool bad; };
+static OtaSink gSink;
+
+static esp_err_t otaEvt(esp_http_client_event_t* e) {
+  // the redirect bodies (301/302) also arrive here: only the final 200 matters
+  if (e->event_id != HTTP_EVENT_ON_DATA || esp_http_client_get_status_code(e->client) != 200) return ESP_OK;
+  if (gSink.file) {
+    if (gSink.file->write((const uint8_t*)e->data, e->data_len) != (size_t)e->data_len) { gSink.bad = true; return ESP_FAIL; }
+  } else {
+    if (gSink.len + e->data_len > gSink.cap) { gSink.bad = true; return ESP_FAIL; }
+    memcpy(gSink.buf + gSink.len, e->data, e->data_len);
+  }
+  gSink.len += e->data_len;
+  if (gSink.total) gOtaProgress = gSink.p0 + (int)((uint64_t)gSink.len * (gSink.p1 - gSink.p0) / gSink.total);
+  return ESP_OK;
+}
+
+// GET with TLS validated by the CA bundle; follows redirects (the GitHub download goes to the CDN)
+static bool otaGet(const char* url) {
+  esp_http_client_config_t cfg = {};
+  cfg.url = url;
+  cfg.event_handler = otaEvt;
+  cfg.crt_bundle_attach = esp_crt_bundle_attach;
+  cfg.user_agent = "RazorOS";            // o GitHub exige User-Agent
+  cfg.timeout_ms = 20000;
+  cfg.buffer_size = gSink.file ? 4096 : 1024;      // download: the signed CDN URL is long; check: saves internal RAM
+  cfg.buffer_size_tx = gSink.file ? 2048 : 512;
+  cfg.max_redirection_count = 5;
+  esp_http_client_handle_t c = esp_http_client_init(&cfg);
+  if (!c) return false;
+  const esp_err_t err = esp_http_client_perform(c);
+  const int code = esp_http_client_get_status_code(c);
+  esp_http_client_cleanup(c);
+  Serial.printf("[OTA] GET err=%d http=%d bytes=%u\n", (int)err, code, (unsigned)gSink.len);
+  return err == ESP_OK && code == 200 && !gSink.bad;
+}
+
+static bool otaDownload(const char* url, const char* path, size_t expect, int p0, int p1) {
+  File f = SD.open(path, FILE_WRITE);
+  if (!f) return false;
+  gSink = OtaSink();
+  gSink.file = &f; gSink.total = expect; gSink.p0 = p0; gSink.p1 = p1;
+  const bool ok = otaGet(url);
+  f.close();
+  return ok && (expect == 0 || gSink.len == expect);   // size different from the announced one = truncated download
+}
+
+// Short task: queries the latest release and, if it is newer than the current one, raises otaAskState
+static void otaCheckRun() {
+  uint8_t* body = (uint8_t*)heap_caps_malloc(OTA_JSON_MAX + 1, MALLOC_CAP_SPIRAM);
+  bool answered = false;   // the API answered 200 (even without a new version)
+  Serial.printf("[OTA] checking %s (internal RAM: free %u, largest block %u)\n", OTA_API_URL,
+                (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+  if (body) {
+    gSink = OtaSink();
+    gSink.buf = body; gSink.cap = OTA_JSON_MAX;
+    if (otaGet(OTA_API_URL)) {
+      answered = true;
+      body[gSink.len] = 0;
+      StaticJsonDocument<192> flt;   // keeps only what matters
+      flt["tag_name"] = true;
+      flt["assets"][0]["name"] = true;
+      flt["assets"][0]["size"] = true;
+      flt["assets"][0]["browser_download_url"] = true;
+      DynamicJsonDocument doc(4096);
+      const DeserializationError je = deserializeJson(doc, (char*)body, DeserializationOption::Filter(flt));
+      if (je) Serial.printf("[OTA] invalid JSON: %s\n", je.c_str());
+      else {
+        const char* tag = doc["tag_name"] | "";
+        char fw[256] = "", zp[256] = "";
+        size_t fwSz = 0, zipSz = 0;
+        for (JsonObject a : doc["assets"].as<JsonArray>()) {
+          const char* n = a["name"] | "";
+          if (!strcmp(n, OTA_FW_ASSET)) { strlcpy(fw, a["browser_download_url"] | "", sizeof(fw)); fwSz = a["size"] | 0; }
+          else if (!strcmp(n, OTA_ZIP_ASSET)) { strlcpy(zp, a["browser_download_url"] | "", sizeof(zp)); zipSz = a["size"] | 0; }
+        }
+        Serial.printf("[OTA] release %s (current %s)\n", tag, KERNEL_VERSION);
+        if (fw[0] && otaVer(tag) > otaVer(KERNEL_VERSION) && strcmp(tag, otaDeclined) != 0 && otaAskState == 0) {
+          strlcpy(otaTag, tag, sizeof(otaTag));
+          strlcpy(otaFwUrl, fw, sizeof(otaFwUrl));
+          strlcpy(otaZipUrl, zp, sizeof(otaZipUrl));
+          otaFwSize = fwSz; otaZipSize = zipSz;
+          otaAskState = 1;   // last: the kernel only reads the fields above after this
+        }
+      }
+    }
+  }
+  if (body) free(body);
+  otaChecked = answered;
+  if (!answered) { otaFails++; otaRetryMs = millis() + 90000; Serial.printf("[OTA] check failed (%u/3), retrying in 90 s\n", (unsigned)otaFails);
+    if (gBootComplete && !gOtaActive && otaFails < 3) otaClosedCheckReq = true;   // failed with Lua running: redo with the VM closed
+  }
+  otaBusy = false;
+}
+
+static void otaCheckTask(void*) {
+  otaCheckRun();
+  vTaskDelete(NULL);
+}
+
+static void otaMaybeCheck() {
+  // only after boot and Lua's 1st frame: the popup never appears over an empty screen
+  if (otaChecked || otaBusy || otaFails >= 3 || gOtaActive || !gBootComplete || gLastShownIdx < 0) return;
+  if (otaClosedCheckReq) return;   // a check with the VM closed is already pending (the kernel runs it when in sys.lua)
+  if ((int32_t)(millis() - otaRetryMs) < 0) return;
+  // With the Lua VM open, internal RAM can't hold TLS (mbedtls_ssl_setup fails with ALLOC_FAILED, -0x7F00): don't try
+  // and don't even spend the task's 12 KB stack; go straight to the check with the VM closed (kernelOtaClosedCheck).
+  if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < OTA_TLS_MIN_FREE) {
+    Serial.printf("[OTA] not enough internal RAM for TLS with Lua running (%u B free): checking with the VM closed\n",
+                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    otaClosedCheckReq = true;
+    return;
+  }
+  // No new task (12 KB of stack in internal RAM): kernelTask itself runs otaCheckRun() (see kernelTask)
+  otaBusy = true;
+  otaKernelCheckReq = true;
+}
+
+// Called by syncTime() at boot: runs the check and waits (up to 30 s) with Wi-Fi still on.
+// The popup only appears later, when Lua draws the 1st frame.
+static void otaBootCheck() {
+  otaBusy = true;
+  if (xTaskCreatePinnedToCore(otaCheckTask, "OTA_CHECK", 12288, NULL, 1, NULL, 0) != pdPASS) { otaBusy = false; return; }
+  for (int i = 0; i < 600 && otaBusy; i++) delay(50);
+}
+
+// ----- Progress screen (draws directly on tft: only the kernel touches the panel during OTA) -----
+static void otaDrawProgress(const char* st, int pct) {
+  static char lastSt[40] = "";
+  static int lastPct = -9;
+  if (pct < 0) pct = 0;
+  if (pct > 100) pct = 100;
+  if (pct == lastPct && !strcmp(st, lastSt)) return;
+  lastPct = pct;
+  strlcpy(lastSt, st, sizeof(lastSt));
+
+  const int bx = 60, by = 170, bw = 360, bh = 16, fillW = bw * pct / 100;
+  tft.setFont(&fonts::Font2);
+  tft.setTextSize(1);
+  tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  tft.setTextDatum(textdatum_t::top_center);
+  tft.drawString("RazorOS", 240, 90);
+  tft.fillRect(0, 125, 480, 24, TFT_BLACK);
+  tft.drawString(st, 240, 128);
+  tft.drawRect(bx - 1, by - 1, bw + 2, bh + 2, TFT_WHITE);
+  tft.fillRect(bx, by, fillW, bh, TFT_GREEN);
+  tft.fillRect(bx + fillW, by, bw - fillW, bh, TFT_BLACK);
+  char b[8];
+  snprintf(b, sizeof(b), "%d%%", pct);
+  tft.fillRect(0, 195, 480, 24, TFT_BLACK);
+  tft.drawString(b, 240, 198);
+}
+
+static void otaCleanUpdateDir() {
+  SD.remove("/update/state.json");
+  SD.remove("/update/fw.bin");
+  SD.remove("/update/sd.zip");
+  SD.rmdir("/update");
+}
+
+// Any failure: cleans the SD and restarts (boot returns to sys.lua and nothing was changed in flash)
+static void otaFail(const char* why) {
+  Serial.printf("[OTA] FAILED: %s\n", why);
+  Update.abort();
+  otaCleanUpdateDir();
+  gOtaStatus = "Update failed";
+  vTaskDelay(pdMS_TO_TICKS(3000));
+  esp_restart();
+}
+
+static void otaWorker(void*) {
+  const bool hasZip = otaZipUrl[0] != 0;
+  SD.mkdir("/update");
+
+  gOtaStatus = "Connecting to Wi-Fi";
+  if (!wifiEnabled) wifiApply(true);   // boot leaves Wi-Fi off until Lua turns it on: connects to the saved network
+  for (int i = 0; i < 450 && WiFi.status() != WL_CONNECTED; i++) vTaskDelay(pdMS_TO_TICKS(100));
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.printf("[OTA] Wi-Fi status=%d, saved network='%s'\n", (int)WiFi.status(), wifiSavedSsid);
+    otaFail("no Wi-Fi");
+  }
+
+  gOtaStatus = "Downloading firmware";
+  if (!otaDownload(otaFwUrl, "/update/fw.bin", otaFwSize, 0, hasZip ? 70 : 100)) otaFail("firmware download");
+  if (hasZip) {
+    gOtaStatus = "Downloading SD files";
+    if (!otaDownload(otaZipUrl, "/update/sd.zip", otaZipSize, 70, 100)) otaFail("zip download");
+  }
+
+  // Writes to flash from the SD (without depending on the network at the critical moment)
+  gOtaStatus = "Installing";
+  gOtaProgress = 0;
+  File f = SD.open("/update/fw.bin");
+  if (!f) otaFail("open fw.bin");
+  const size_t sz = f.size();
+  if (!Update.begin(sz, U_FLASH)) otaFail("Update.begin (OTA partition, or .bin too large)");
+  uint8_t* buf = (uint8_t*)heap_caps_malloc(4096, MALLOC_CAP_SPIRAM);
+  if (!buf) otaFail("out of RAM");
+  size_t done = 0, n;
+  while ((n = f.read(buf, 4096)) > 0) {
+    if (Update.write(buf, n) != n) otaFail("Update.write");
+    done += n;
+    gOtaProgress = (int)((uint64_t)done * 100 / sz);
+  }
+  f.close();
+  if (!Update.end(true)) otaFail("Update.end (invalid image)");
+
+  // Only now is the new firmware active: mark the zip for the next boot to extract
+  if (hasZip) {
+    File s = SD.open("/update/state.json", FILE_WRITE);
+    if (s) { s.print("{\"sd_pending\":true}"); s.close(); }
+  }
+  gOtaStatus = "Restarting";
+  gOtaProgress = 100;
+  vTaskDelay(pdMS_TO_TICKS(1000));
+  esp_restart();
+}
+
+// With Lua running, TLS doesn't fit in internal RAM (the VM holds ~120 KB). On the home screen, the kernel closes the VM for a few
+// seconds, checks and returns to sys.lua (or opens the popup, if there is a new version).
+static void kernelOtaClosedCheck() {
+  otaClosedCheckReq = false;
+  gOtaActive = true;                        // bloqueia outras checagens
+  requestProgramSwitch(OTA_SENTINEL);
+  const uint32_t t0 = millis();
+  while (!gOtaVmClosed && (millis() - t0) < 8000) vTaskDelay(pdMS_TO_TICKS(20));
+  if (!gOtaVmClosed) esp_restart();         // the program didn't unwind: same last resort as HOME
+  // Bluetooth stays on. Without creating the check task (12 KB of internal stack), runs the check on the stack
+  // of the Lua task, which is idle waiting for the next program (see taskLuaApp).
+  otaLuaRunReq = true;
+  const uint32_t tc = millis();
+  while (otaLuaRunReq && (millis() - tc) < 40000) vTaskDelay(pdMS_TO_TICKS(50));
+  if (!otaChecked) otaFails = 3;            // failed again: give up until Wi-Fi reconnects
+  if (otaAskState == 1) kernelRunOtaDialog();   // Y doesn't return (installs and restarts); N comes back here
+  gOtaActive = false;
+  requestProgramSwitch(HOME_PROGRAM_PATH);  // reabre o sys.lua
+}
+
+// ----- "Update available" popup + display takeover -----
+static void kernelRunOtaDialog() {
+  kernelDisplayBegin();
+  toastActive = false;
+
+  const int W = 380, H = 130;
+  const int x = (tft.width() - W) / 2, y = (tft.height() - H) / 2, cx = x + W / 2;
+  const uint16_t bg = tft.color565(20, 20, 20);
+  char line[56];
+  snprintf(line, sizeof(line), "%s -> %s", KERNEL_VERSION, otaTag);
+  tft.fillRoundRect(x, y, W, H, 8, bg);
+  tft.drawRoundRect(x, y, W, H, 8, TFT_WHITE);
+  tft.setFont(&fonts::Font2);
+  tft.setTextSize(1);
+  tft.setTextColor(TFT_WHITE, bg);
+  tft.setTextDatum(textdatum_t::top_center);
+  tft.drawString("Update available", cx, y + 14);
+  tft.drawString(line, cx, y + 44);
+  tft.drawString("Download and install now?", cx, y + 68);
+  tft.drawString("[Y] Update        [N] Later", cx, y + 102);
+
+  if (!kernelWaitSN()) {
+    strlcpy(otaDeclined, otaTag, sizeof(otaDeclined));   // don't ask again for this version until the next boot
+    kernelRepaint(0, 0, tft.width(), tft.height());
+    kernelDisplayEnd();
+    otaAskState = 0;
+    return;
+  }
+
+  // Y: releases the display just so Lua can wake up and unwind, closes the VM and takes the display again
+  gOtaActive = true;
+  kernelDisplayEnd();
+  requestProgramSwitch(OTA_SENTINEL);
+  const uint32_t t0 = millis();
+  while (!gOtaVmClosed && (millis() - t0) < 8000) vTaskDelay(pdMS_TO_TICKS(20));
+  if (!gOtaVmClosed) esp_restart();      // the program didn't unwind: same last resort as HOME
+
+  bluetoothApply(false);                 // frees internal RAM for TLS (the BLE mouse doesn't matter here)
+  WiFi.setSleep(false);
+  vTaskDelay(pdMS_TO_TICKS(1000));       // the BLE stack takes a moment to release the memory
+
+  kernelDisplayBegin();                  // NEVER returned: the kernel is the sole owner of the panel until restart
+  tft.fillScreen(TFT_BLACK);
+  gOtaStatus = "Preparando";
+  gOtaProgress = 0;
+  xTaskCreatePinnedToCore(otaWorker, "OTA_WORKER", 12288, NULL, 1, NULL, 1);
+  for (;;) {                             // this loop replaces kernelTask's loop: HOME/Wi-Fi/BT are ignored
+    otaDrawProgress(gOtaStatus, gOtaProgress);
+    vTaskDelay(pdMS_TO_TICKS(50));
+  }
+}
+
+// ----- Configuration JSON merge (ArduinoJson v6) -----
+// Copies to 'dst' only the keys that don't exist. Returns true if it added anything.
+static bool jsonMergeMissing(JsonObject dst, JsonObjectConst src) {
+  bool changed = false;
+  for (JsonPairConst kv : src) {
+    const char* key = kv.key().c_str();
+    if (!dst.containsKey(key)) {
+      dst[String(key)] = kv.value();          // copia profunda; String copia a chave
+      changed = true;
+    } else {
+      JsonVariant d = dst[key];
+      if (d.is<JsonObject>() && kv.value().is<JsonObjectConst>())
+        changed |= jsonMergeMissing(d.as<JsonObject>(), kv.value().as<JsonObjectConst>());
+      // any other case: the key exists, keep the SD value
+    }
+  }
+  return changed;
+}
+
+// 1 = merged/created, 0 = nothing to change, <0 = error (the SD file stays intact)
+static int jsonMergeFile(const char* path, const char* defaultsJson) {
+  String tmp = String(path) + ".upd_tmp";
+  // power loss between remove and rename (below): only the already validated temporary file was left
+  if (!SD.exists(path) && SD.exists(tmp.c_str())) SD.rename(tmp.c_str(), path);
+
+  DynamicJsonDocument def(JSON_MERGE_CAP);
+  if (deserializeJson(def, defaultsJson)) return -1;      // const char* => strings copiadas
+
+  if (!SD.exists(path)) {                                  // new file: create it as it came
+    File f = SD.open(path, FILE_WRITE);
+    if (!f) return -4;
+    serializeJson(def, f); f.close();
+    return 1;
+  }
+
+  DynamicJsonDocument cur(JSON_MERGE_CAP);
+  File f = SD.open(path);
+  DeserializationError err = deserializeJson(cur, f);
+  f.close();
+  if (err || !cur.is<JsonObject>()) return -2;             // corrupted: don't touch
+
+  if (!jsonMergeMissing(cur.as<JsonObject>(), def.as<JsonObject>())) return 0;
+  if (cur.overflowed()) return -3;
+
+  File w = SD.open(tmp.c_str(), FILE_WRITE);
+  if (!w) return -4;
+  size_t n = serializeJson(cur, w);
+  w.close();
+  if (n == 0) { SD.remove(tmp.c_str()); return -4; }
+
+  DynamicJsonDocument chk(JSON_MERGE_CAP);                 // checks that the result can be read back before swapping
+  File r = SD.open(tmp.c_str());
+  err = deserializeJson(chk, r);
+  r.close();
+  if (err) { SD.remove(tmp.c_str()); return -5; }
+
+  SD.remove(path);
+  SD.rename(tmp.c_str(), path);
+  return 1;
+}
+
+// ----- Extraction of razoros_microsd.zip (on the boot after the OTA) -----
+static File gZf;
+static void* zOpen(const char* fn, int32_t* sz) { gZf = SD.open(fn); if (!gZf) return nullptr; *sz = gZf.size(); return &gZf; }
+static void zClose(void* p) { (void)p; gZf.close(); }
+static int32_t zRead(void* p, uint8_t* b, int32_t n) { (void)p; return gZf.read(b, n); }
+// 3rd argument = offset origin (SEEK_SET/SEEK_CUR/SEEK_END), as in fseek
+static int32_t zSeek(void* p, int32_t pos, int whence) {
+  (void)p;
+  if (whence == SEEK_CUR) pos += (int32_t)gZf.position();
+  else if (whence == SEEK_END) pos += (int32_t)gZf.size();
+  return gZf.seek(pos);
+}
+
+// true = entry handled (or deliberately ignored); false = read/write error
+static bool otaExtractEntry(UNZIP& z, const char* name, uint32_t size, uint8_t* buf) {
+  if (name[0] == '/' || strstr(name, "..")) return true;   // caminho suspeito: ignora
+  char path[140];
+  snprintf(path, sizeof(path), "/%s", name);
+  const size_t L = strlen(path);
+  for (size_t i = 1; i < L; i++) if (path[i] == '/') { path[i] = 0; SD.mkdir(path); path[i] = '/'; }
+  if (path[L - 1] == '/') return true;                     // folder entry
+
+  const bool usr = !strncmp(path, "/usr/", 5);
+  const bool json = L > 5 && !strcmp(path + L - 5, ".json");
+  if (usr && !json && SD.exists(path)) return true;        // user data is never overwritten
+
+  if (z.openCurrentFile() != UNZ_OK) return false;
+  bool ok = true;
+  if (json && (usr || !strncmp(path, "/boot/", 6))) {      // configuration: key merge
+    char* def = (size < JSON_MERGE_CAP) ? (char*)heap_caps_malloc(size + 1, MALLOC_CAP_SPIRAM) : nullptr;
+    if (def) {
+      uint32_t got = 0;
+      int n;
+      while (got < size && (n = z.readCurrentFile((uint8_t*)def + got, size - got)) > 0) got += n;
+      def[got] = 0;
+      Serial.printf("[OTA] merge %s -> %d\n", path, jsonMergeFile(path, def));   // a merge error doesn't abort
+      free(def);
+    } else {
+      ok = false;
+    }
+  } else {
+    char tmp[150];
+    snprintf(tmp, sizeof(tmp), "%s.upd_tmp", path);
+    File w = SD.open(tmp, FILE_WRITE);
+    ok = (bool)w;
+    int n;
+    while (ok && (n = z.readCurrentFile(buf, 4096)) > 0) ok = (w.write(buf, n) == (size_t)n);
+    if (w) w.close();
+    if (ok) { SD.remove(path); ok = SD.rename(tmp, path); }
+    else SD.remove(tmp);
+  }
+  z.closeCurrentFile();
+  return ok;
+}
+
+static bool otaExtractZip() {
+  UNZIP* z = new UNZIP;   // ~41 KB (includes the inflate dictionary): goes to PSRAM and is freed at the end
+  uint8_t* buf = (uint8_t*)heap_caps_malloc(4096, MALLOC_CAP_SPIRAM);
+  bool ok = false;
+  if (z && buf && z->openZIP("/update/sd.zip", zOpen, zClose, zRead, zSeek) == UNZ_OK) {
+    unz_file_info fi;
+    char name[128];
+    uint32_t total = 0, done = 0;
+    for (int rc = z->gotoFirstFile(); rc == UNZ_OK; rc = z->gotoNextFile())
+      if (z->getFileInfo(&fi, name, sizeof(name), NULL, 0, NULL, 0) == UNZ_OK) total += fi.uncompressed_size;
+    ok = true;
+    for (int rc = z->gotoFirstFile(); rc == UNZ_OK; rc = z->gotoNextFile()) {
+      if (z->getFileInfo(&fi, name, sizeof(name), NULL, 0, NULL, 0) != UNZ_OK) { ok = false; break; }
+      otaDrawProgress("Updating SD files", total ? (int)((uint64_t)done * 100 / total) : 100);
+      if (!otaExtractEntry(*z, name, fi.uncompressed_size, buf)) { Serial.printf("[OTA] error in %s\n", name); ok = false; break; }
+      done += fi.uncompressed_size;
+    }
+    z->closeZIP();
+  }
+  if (buf) free(buf);
+  delete z;
+  return ok;
+}
+
+// Called in setup(), right after starting the SD
+static void otaBootApply() {
+  if (!SD.exists("/update")) return;
+  if (SD.exists("/update/state.json") && SD.exists("/update/sd.zip")) {
+    tft.fillScreen(TFT_BLACK);
+    otaDrawProgress("Updating SD files", 0);
+    // shortcut: if extraction fails, clean up and continue booting (don't retry); upgrade: retry up to N times
+    Serial.printf("[OTA] zip extraction: %s\n", otaExtractZip() ? "ok" : "FAILED");
+  }
+  otaCleanUpdateDir();   // also deletes leftovers from interrupted downloads
+}
+
 // ===== Kernel (Core 0) =====
 void setup() {
   esp_task_wdt_deinit();
@@ -8404,10 +8935,12 @@ void setup() {
     tft.setTextColor(TFT_WHITE);
     tft.setTextSize(1.5);
     tft.setCursor(5, 5);
-    tft.print("ERR 0x001 - Couldn't initiate SD Card module.");
+    tft.print("ERR 0x001 - Couldn't initialize SD card module.");
     while (1);
   }
   Serial.printf("Started SD module\n");
+
+  otaBootApply();   // finishes a pending update (extracts the zip from the SD) before reading the configs
 
   // LOAD BIOS CONFIG
   File biosConfigFile = SD.open("/boot/boot.json");
@@ -8420,7 +8953,7 @@ void setup() {
   DeserializationError error = deserializeJson(BiosConfiguration, biosConfigFile);
 
   if (error) {
-    Serial.print("Erro parse: ");
+    Serial.print("Parse error: ");
     Serial.println(error.c_str());
     biosConfigFile.close();
     return;
@@ -8479,7 +9012,7 @@ void setup() {
   DeserializationError _error = deserializeJson(SystemConfiguration, generalConfigFile);
 
   if (_error) {
-    Serial.print("Erro parse: ");
+    Serial.print("Parse error: ");
     Serial.println(_error.c_str());
     generalConfigFile.close();
     return;
@@ -8504,8 +9037,8 @@ void setup() {
   delay(2000);
   bootTaskExit = false;
 
-  // Libera os sprites da tela de boot (~310 KB de PSRAM, nunca mais usados) e liga o motor de apresentação
-  // (buffers de DMA em internal RAM, 2º buffer de quadro, tarefa de blit).
+  // Frees the boot screen sprites (~310 KB of PSRAM, never used again) and starts the presentation engine
+  // (DMA buffers in internal RAM, 2nd frame buffer, blit task).
   boot_bg->freeAll();
   boot_loadingicon->freeAll();
   displayEngineBegin();
@@ -8517,12 +9050,12 @@ void setup() {
     tft.setTextColor(TFT_WHITE);
     tft.setTextSize(1.5);
     tft.setCursor(5, 5);
-    tft.print("ERR 0x003 - Couldn't open user user.json.");
+    tft.print("ERR 0x003 - Couldn't open user settings user.json.");
   }
   DeserializationError _errorUser = deserializeJson(UserConfiguration, userConfigFile);
 
   if (_errorUser) {
-    Serial.print("Erro parse: ");
+    Serial.print("Parse error: ");
     Serial.println(_errorUser.c_str());
     userConfigFile.close();
     return;
@@ -8551,6 +9084,7 @@ void setup() {
 
   kernelServicesBegin();
   Serial.printf("Kernel Services Started\n");
+  gBootComplete = true;
 
   Serial.printf("Starting LUA VM\n");
 

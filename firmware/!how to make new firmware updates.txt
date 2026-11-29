@@ -1,0 +1,6 @@
+1. Alter the definition KERNEL_VERSION to be higher than the latest version on GitHub Releases
+2. In ArduinoIDE, go to Sketch->Export Compiled Binary
+3. Open the folder "build/esp32.esp32.gen4-ESP32-S3R8n16" inside the firmware.ino directory and rename the file "firmware.ino.bin" to "razoros_firmware.bin"
+4. Create a new release with a tag named "v{KERNEL_VERSION}", whose name is "RazorOS Kernel v{KERNEL_VERSION}", and attach the file "razoros_firmware.bin" to the release assets.
+5. If the MicroSD card folders have been changed, pack the modifications into "razoros_microsd.zip" and attach it to the release assets.
+6. Commit the release
