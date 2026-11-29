@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RazorOS – composição da heap interna</title>
+<style>
+  :root{--bg:#fcfcfb;--ink:#0b0b0b;--ink2:#52514e;--muted:#898781;--line:#e1e0d9;--card:#f1efe8}
+  @media (prefers-color-scheme:dark){:root{--bg:#151515;--ink:#f0efec;--ink2:#c3c2b7;--muted:#898781;--line:#2c2c2a;--card:#222220}}
+  *{box-sizing:border-box}
+  body{margin:0;padding:24px 16px 48px;background:var(--bg);color:var(--ink);font:16px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+  main{max-width:760px;margin:0 auto}
+  h1{font-size:22px;font-weight:500;margin:0 0 4px}
+  p.sub{margin:0 0 20px;color:var(--ink2);font-size:14px}
+  .controls{display:flex;flex-direction:column;gap:12px;background:var(--card);border-radius:8px;padding:14px 16px;margin-bottom:20px}
+  .row{display:flex;align-items:center;gap:12px;font-size:14px}
+  .row label{color:var(--ink2);white-space:nowrap}
+  .row input[type=range]{flex:1;min-width:0}
+  .row output{font-weight:500;min-width:64px;text-align:right}
+  .chart{position:relative;width:100%;height:360px}
+  #lg{margin-top:20px;font-size:13px;color:var(--ink2)}
+  .grp{margin:0 0 12px}
+  .grp b{display:block;color:var(--ink);font-weight:500;font-size:14px}
+  .items{display:flex;flex-wrap:wrap;gap:2px 16px;margin-top:2px}
+  .items span{display:flex;align-items:center;gap:6px}
+  .sw{width:10px;height:10px;border-radius:2px;flex:none}
+  .note{margin-top:24px;padding-top:16px;border-top:1px solid var(--line);font-size:13px;color:var(--ink2)}
+  .note code{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px}
+  :focus-visible{outline:2px solid #2a78d6;outline-offset:2px}
+</style>
+</head>
+<body>
+<main>
+  <h1>RazorOS: composição da heap interna</h1>
+  <p class="sub">ESP32-S3 rodando o test_3d, com heap interna total de 340 KB. Passe o mouse nas fatias para ver os valores.</p>
+
+  <div class="chart"><canvas id="pie" role="img" aria-label="Pizza da composição da heap interna: sistema, 3D, display e Lua, e heap livre">Composição da heap interna do RazorOS.</canvas></div>
+  <div id="lg"></div>
+
+  <div class="note">
+    <p><b>Medido no log:</b> z-buffer (76.800 B), outras alocações do R3D (~5,8 KB, queda de 82.788 B menos o z-buffer), stack Lua (16.384 B), VM Lua do sys.lua (~6 KB, de 154.876 → 160.980 B no shutdown) e heap livre (78.192 B no <code>R3D ready</code>).</p>
+    <p><b>Calculado:</b> buffers DMA do display, 3840 px × 2 bytes × 2 buffers, supondo RGB565.</p>
+    <p><b>Estimado:</b> WiFi, BLE, stacks das tasks, IDF, SD, display e JSON usam valores típicos de ESP32-S3. O total da heap (340 KB) é uma suposição, e "Sistema" é o total menos o restante. Para valores reais, imprima <code>heap_caps_get_free_size(MALLOC_CAP_INTERNAL)</code> após cada etapa do boot.</p>
+  </div>
+</main>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.js"></script>
+<script>
+(function () {
+  var css = getComputedStyle(document.documentElement);
+  var $ = function (id) { return document.getElementById(id); };
+  var TOTAL_KB = 340;
+
+  var system = [
+    ['WiFi', 50, '#5f5e5a', 'estimado'],
+    ['BLE', 40, '#76746e', 'estimado'],
+    ['Stacks das tasks', 20, '#898781', 'estimado'],
+    ['IDF, FreeRTOS e drivers', 14, '#9c9a93', 'estimado'],
+    ['SD / FATFS', 8, '#aeaca4', 'estimado'],
+    ['Engine do display', 8, '#c3c2b7', 'estimado'],
+    ['Configs JSON', 6, '#d3d1c7', 'estimado'],
+    ['VM Lua do sys.lua', 6, '#e1e0d9', 'medido']
+  ];
+  var systemFixed = system.reduce(function (a, p) { return a + p[1]; }, 0);
+
+  function build(total, zInPsram) {
+    var z = zInPsram ? 0 : 75.0;
+    var r3dOther = 5.8, dma = 15.0, luaStack = 16.0, free = 76.4 + (zInPsram ? 75.0 : 0);
+    var known = systemFixed + z + r3dOther + dma + luaStack + free;
+    var gap = total - known;
+    var sysItems = system.slice();
+    if (Math.abs(gap) > 0.05) {
+      sysItems.push(['Sistema (ajuste pelo total)', Math.max(gap, 0), '#888780', 'por diferença']);
+    }
+    var g3d = [['Z-buffer 3D', z, '#0c447c', 'medido'], ['Outras alocações R3D', r3dOther, '#378add', 'medido']];
+    return [
+      ['Sistema', sysItems],
+      ['3D', g3d.filter(function (p) { return p[1] > 0; })],
+      ['Display e Lua', [['Buffers DMA do display', dma, '#eb6834', 'calculado'], ['Stack Lua', luaStack, '#eda100', 'medido']]],
+      ['Livre', [['Heap livre', free, '#1baf7a', 'medido']]]
+    ];
+  }
+
+  var chart;
+  function fmt(n) { return n.toFixed(1).replace('.', ','); }
+
+  function render() {
+    var total = TOTAL_KB;
+    var z = false;
+    var groups = build(total, z);
+    var flat = [];
+    groups.forEach(function (g) { g[1].forEach(function (p) { flat.push(p); }); });
+    var sum = flat.reduce(function (a, p) { return a + p[1]; }, 0);
+
+    $('lg').innerHTML = groups.map(function (g) {
+      var s = g[1].reduce(function (a, p) { return a + p[1]; }, 0);
+      return '<div class="grp"><b>' + g[0] + ': ' + fmt(s) + ' KB (' + fmt(s / sum * 100) + '%)</b><div class="items">' +
+        g[1].map(function (p) {
+          return '<span><i class="sw" style="background:' + p[2] + '"></i>' + p[0] + ' ' + fmt(p[1]) + ' KB (' + p[3] + ')</span>';
+        }).join('') + '</div></div>';
+    }).join('');
+
+    var data = {
+      labels: flat.map(function (p) { return p[0]; }),
+      datasets: [{
+        data: flat.map(function (p) { return p[1]; }),
+        backgroundColor: flat.map(function (p) { return p[2]; }),
+        borderColor: css.getPropertyValue('--bg').trim(),
+        borderWidth: 2
+      }]
+    };
+    if (chart) { chart.data = data; chart.update(); return; }
+    chart = new Chart($('pie'), {
+      type: 'pie',
+      data: data,
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        plugins: {
+          legend: { display: false },
+          tooltip: {
+            callbacks: {
+              label: function (c) {
+                var v = c.parsed;
+                var t = c.dataset.data.reduce(function (a, b) { return a + b; }, 0);
+                return c.label + ': ' + fmt(v) + ' KB (' + fmt(v / t * 100) + '%)';
+              }
+            }
+          }
+        }
+      }
+    });
+  }
+
+  render();
+})();
+</script>
+</body>
+</html>
