@@ -1,9 +1,9 @@
 <!DOCTYPE html>
-<html lang="pt-BR">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>RazorOS – composição da heap interna</title>
+<title>RazorOS – internal heap map</title>
 <style>
   :root{--bg:#fcfcfb;--ink:#0b0b0b;--ink2:#52514e;--muted:#898781;--line:#e1e0d9;--card:#f1efe8}
   @media (prefers-color-scheme:dark){:root{--bg:#151515;--ink:#f0efec;--ink2:#c3c2b7;--muted:#898781;--line:#2c2c2a;--card:#222220}}
@@ -13,10 +13,11 @@
   h1{font-size:22px;font-weight:500;margin:0 0 4px}
   p.sub{margin:0 0 20px;color:var(--ink2);font-size:14px}
   .controls{display:flex;flex-direction:column;gap:12px;background:var(--card);border-radius:8px;padding:14px 16px;margin-bottom:20px}
-  .row{display:flex;align-items:center;gap:12px;font-size:14px}
+  .row{display:flex;align-items:center;gap:12px;font-size:14px;flex-wrap:wrap}
   .row label{color:var(--ink2);white-space:nowrap}
-  .row input[type=range]{flex:1;min-width:0}
-  .row output{font-weight:500;min-width:64px;text-align:right}
+  .seg{display:flex;flex-wrap:wrap;gap:6px}
+  .seg button{font:inherit;font-size:13px;color:var(--ink);background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer}
+  .seg button[aria-pressed=true]{border-color:#2a78d6;box-shadow:inset 0 0 0 1px #2a78d6;font-weight:500}
   .chart{position:relative;width:100%;height:360px}
   #lg{margin-top:20px;font-size:13px;color:var(--ink2)}
   .grp{margin:0 0 12px}
@@ -24,6 +25,9 @@
   .items{display:flex;flex-wrap:wrap;gap:2px 16px;margin-top:2px}
   .items span{display:flex;align-items:center;gap:6px}
   .sw{width:10px;height:10px;border-radius:2px;flex:none}
+  table{width:100%;border-collapse:collapse;font-size:13px;margin-top:8px}
+  th,td{text-align:left;padding:4px 8px 4px 0;border-bottom:1px solid var(--line);vertical-align:top}
+  th{font-weight:500;color:var(--ink)} td{color:var(--ink2)}
   .note{margin-top:24px;padding-top:16px;border-top:1px solid var(--line);font-size:13px;color:var(--ink2)}
   .note code{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px}
   :focus-visible{outline:2px solid #2a78d6;outline-offset:2px}
@@ -31,16 +35,31 @@
 </head>
 <body>
 <main>
-  <h1>RazorOS: composição da heap interna</h1>
-  <p class="sub">ESP32-S3 rodando o test_3d, com heap interna total de 340 KB. Passe o mouse nas fatias para ver os valores.</p>
+  <h1>RazorOS: internal heap map</h1>
+  <p class="sub">ESP32-S3 internal RAM, 330 KB total heap. Pick a moment of the boot/runtime and hover over the slices to see the values.</p>
 
-  <div class="chart"><canvas id="pie" role="img" aria-label="Pizza da composição da heap interna: sistema, 3D, display e Lua, e heap livre">Composição da heap interna do RazorOS.</canvas></div>
+  <div class="controls">
+    <div class="row"><label>Moment</label>
+      <div class="seg" id="seg" role="group" aria-label="Measurement moment"></div></div>
+  </div>
+
+  <div class="chart"><canvas id="pie" role="img" aria-label="Pie chart of the RazorOS internal heap composition at the selected moment">RazorOS internal heap composition.</canvas></div>
   <div id="lg"></div>
 
   <div class="note">
-    <p><b>Medido no log:</b> z-buffer (76.800 B), outras alocações do R3D (~5,8 KB, queda de 82.788 B menos o z-buffer), stack Lua (16.384 B), VM Lua do sys.lua (~6 KB, de 154.876 → 160.980 B no shutdown) e heap livre (78.192 B no <code>R3D ready</code>).</p>
-    <p><b>Calculado:</b> buffers DMA do display, 3840 px × 2 bytes × 2 buffers, supondo RGB565.</p>
-    <p><b>Estimado:</b> WiFi, BLE, stacks das tasks, IDF, SD, display e JSON usam valores típicos de ESP32-S3. O total da heap (340 KB) é uma suposição, e "Sistema" é o total menos o restante. Para valores reais, imprima <code>heap_caps_get_free_size(MALLOC_CAP_INTERNAL)</code> após cada etapa do boot.</p>
+    <p><b>Measured in the log (free internal RAM, in bytes):</b></p>
+    <table>
+      <tr><th>Event</th><th>Free</th><th>Largest block</th></tr>
+      <tr><td>OTA check during boot (Wi-Fi on, before the display engine and the tasks)</td><td>170,908</td><td>126,964</td></tr>
+      <tr><td>Lua VM start (boot complete)</td><td>163,172</td><td>–</td></tr>
+      <tr><td>End of sys.lua (VM shutting down → after)</td><td>157,616 → 163,720</td><td>–</td></tr>
+      <tr><td>test_3d: <code>R3D init</code>, before the buffers</td><td>163,720</td><td>86,004</td></tr>
+      <tr><td>test_3d: <code>R3D ready</code></td><td>80,884</td><td>–</td></tr>
+    </table>
+    <p><b>Measured:</b> z-buffer 76,800 B (240×160×2, internal RAM), total cost of <code>r3dInit</code> = 163,720 − 80,884 = 82,836 B, internal allocations of sys.lua = 6,104 B (157,616 → 163,720). test_3d uses no internal RAM before <code>r3dInit</code> (its free heap equals the free heap at program start).</p>
+    <p><b>Calculated from the code:</b> display DMA (<code>DMA_CHUNK_PIXELS</code> 3840 px × 2 B × 2 = 15,360 B, reused by the 3D engine); requested stacks: KERNEL 12,288, LUA_APP 8,192, WIFI_MGR 8,192, BLE_MOUSE 8,192, BLIT 5,120 and R3DBLIT 4,096 (3D only). The rest of <code>r3dInit</code> (82,836 − 76,800 − 4,096 = 1,940 B) is TCB, queues and tables. Not counted: the boot task stack (6,144 B) and the loopTask (8 KB), both already deleted; OTA_CHECK (12 KB), which runs inside KERNEL; r3d_raster (8 KB), because <code>RENDER_DUALCORE</code> is 0.</p>
+    <p><b>Outside internal RAM:</b> 2D frame buffers, toast, 3D color A/B (they fell back to PSRAM: with the z-buffer in place the largest remaining block was ~9 KB), models, textures and the Lua VM heap (<code>MODEL_FORCE_PSRAM</code> = 1). The <code>StaticJsonDocument</code>s (3 × 2 KB) and the <code>gCmdBuf</code> arrays are static memory (.bss), which is already outside the heap total, so they are not in the pie.</p>
+    <p><b>Estimated:</b> Wi-Fi, BLE (NimBLE), IDF/FreeRTOS, SD/FATFS, the display driver and TCBs use typical values. The 330 KB total is fixed; "System (difference)" is whatever is left after subtracting everything else from it.</p>
   </div>
 </main>
 
@@ -49,46 +68,65 @@
 (function () {
   var css = getComputedStyle(document.documentElement);
   var $ = function (id) { return document.getElementById(id); };
-  var TOTAL_KB = 340;
+  var KB = 1024;
+  var TOTAL_KB = 330;
+
+  var STATES = [
+    { id: '3d',   name: '3D running (R3D ready)' },
+    { id: '3d0',  name: '3D starting (before the buffers)' },
+    { id: 'home', name: 'Home (sys.lua running)' }
+  ];
+  var cur = '3d';
 
   var system = [
-    ['WiFi', 50, '#5f5e5a', 'estimado'],
-    ['BLE', 40, '#76746e', 'estimado'],
-    ['Stacks das tasks', 20, '#898781', 'estimado'],
-    ['IDF, FreeRTOS e drivers', 14, '#9c9a93', 'estimado'],
-    ['SD / FATFS', 8, '#aeaca4', 'estimado'],
-    ['Engine do display', 8, '#c3c2b7', 'estimado'],
-    ['Configs JSON', 6, '#d3d1c7', 'estimado'],
-    ['VM Lua do sys.lua', 6, '#e1e0d9', 'medido']
+    ['Wi-Fi (driver, lwIP, buffers)', 44, '#5f5e5a', 'estimated'],
+    ['BLE (NimBLE host + controller)', 38, '#76746e', 'estimated'],
+    ['IDF, FreeRTOS and system tasks', 18, '#898781', 'estimated'],
+    ['SD / FATFS', 4, '#aeaca4', 'estimated'],
+    ['Display driver (LovyanGFX) and queues', 4, '#c3c2b7', 'estimated'],
+    ['Kernel task TCBs', 2.4, '#d3d1c7', 'estimated']
   ];
-  var systemFixed = system.reduce(function (a, p) { return a + p[1]; }, 0);
+  var sysFixed = system.reduce(function (a, p) { return a + p[1]; }, 0);
 
-  function build(total, zInPsram) {
-    var z = zInPsram ? 0 : 75.0;
-    var r3dOther = 5.8, dma = 15.0, luaStack = 16.0, free = 76.4 + (zInPsram ? 75.0 : 0);
-    var known = systemFixed + z + r3dOther + dma + luaStack + free;
+  function build(total, st) {
+    var stacks = [
+      ['KERNEL stack', 12288 / KB, '#eb6834', 'calculated'],
+      ['LUA_APP stack', 8192 / KB, '#f08a5d', 'calculated'],
+      ['WIFI_MGR stack', 8192 / KB, '#f3a47f', 'calculated'],
+      ['BLE_MOUSE stack', 8192 / KB, '#f6bc9f', 'calculated'],
+      ['BLIT stack (2D)', 5120 / KB, '#f9d3bf', 'calculated'],
+      ['Display DMA buffers', 15360 / KB, '#eda100', 'calculated']
+    ];
+    var g3d = [], lua = [], freeItems;
+    if (st === '3d') {
+      g3d = [['3D z-buffer', 76800 / KB, '#0c447c', 'measured'],
+             ['R3DBLIT stack', 4096 / KB, '#378add', 'calculated'],
+             ['R3D TCB, queues and tables', 1940 / KB, '#85b7eb', 'measured']];
+      freeItems = [['Free heap', 80884 / KB, '#1baf7a', 'measured']];
+    } else if (st === '3d0') {
+      freeItems = [['Largest contiguous block', 86004 / KB, '#1baf7a', 'measured'],
+                   ['Fragmented free', (163720 - 86004) / KB, '#7fd6b3', 'measured']];
+    } else {
+      lua = [['sys.lua internal allocations', 6104 / KB, '#7f77dd', 'measured']];
+      freeItems = [['Free heap', 157616 / KB, '#1baf7a', 'measured']];
+    }
+    var known = sysFixed + stacks.reduce(function (a, p) { return a + p[1]; }, 0) +
+      [g3d, lua, freeItems].reduce(function (a, g) { return a + g.reduce(function (b, p) { return b + p[1]; }, 0); }, 0);
     var gap = total - known;
     var sysItems = system.slice();
-    if (Math.abs(gap) > 0.05) {
-      sysItems.push(['Sistema (ajuste pelo total)', Math.max(gap, 0), '#888780', 'por diferença']);
-    }
-    var g3d = [['Z-buffer 3D', z, '#0c447c', 'medido'], ['Outras alocações R3D', r3dOther, '#378add', 'medido']];
-    return [
-      ['Sistema', sysItems],
-      ['3D', g3d.filter(function (p) { return p[1] > 0; })],
-      ['Display e Lua', [['Buffers DMA do display', dma, '#eb6834', 'calculado'], ['Stack Lua', luaStack, '#eda100', 'medido']]],
-      ['Livre', [['Heap livre', free, '#1baf7a', 'medido']]]
-    ];
+    if (Math.abs(gap) > 0.05) sysItems.push(['System (difference)', Math.max(gap, 0), '#888780', 'by difference']);
+    var groups = [['System', sysItems], ['Tasks and DMA (from the code)', stacks]];
+    if (g3d.length) groups.push(['3D', g3d]);
+    if (lua.length) groups.push(['Lua program', lua]);
+    groups.push(['Free', freeItems]);
+    return groups;
   }
 
-  var chart;
-  function fmt(n) { return n.toFixed(1).replace('.', ','); }
+  function fmt(n) { return n.toFixed(1); }
 
+  var chart;
   function render() {
-    var total = TOTAL_KB;
-    var z = false;
-    var groups = build(total, z);
-    var flat = [];
+    var groups = build(TOTAL_KB, cur), flat = [];
     groups.forEach(function (g) { g[1].forEach(function (p) { flat.push(p); }); });
     var sum = flat.reduce(function (a, p) { return a + p[1]; }, 0);
 
@@ -118,20 +156,27 @@
         maintainAspectRatio: false,
         plugins: {
           legend: { display: false },
-          tooltip: {
-            callbacks: {
-              label: function (c) {
-                var v = c.parsed;
-                var t = c.dataset.data.reduce(function (a, b) { return a + b; }, 0);
-                return c.label + ': ' + fmt(v) + ' KB (' + fmt(v / t * 100) + '%)';
-              }
-            }
-          }
+          tooltip: { callbacks: { label: function (c) {
+            var v = c.parsed, t = c.dataset.data.reduce(function (a, b) { return a + b; }, 0);
+            return c.label + ': ' + fmt(v) + ' KB (' + fmt(v / t * 100) + '%)';
+          } } }
         }
       }
     });
   }
 
+  function buildSeg() {
+    $('seg').innerHTML = '';
+    STATES.forEach(function (s) {
+      var b = document.createElement('button');
+      b.type = 'button'; b.textContent = s.name;
+      b.setAttribute('aria-pressed', s.id === cur ? 'true' : 'false');
+      b.onclick = function () { cur = s.id; buildSeg(); render(); };
+      $('seg').appendChild(b);
+    });
+  }
+
+  buildSeg();
   render();
 })();
 </script>
