@@ -27,6 +27,9 @@ Designed using Blender and Fusion360, the Case comes with 2 parts: The lower box
 <img width="1920" height="1080" alt="showcase2" src="https://github.com/user-attachments/assets/9ee80f2c-4026-4cf4-a495-fd0dc872b282" />
 <img width="1920" height="1080" alt="showcase3" src="https://github.com/user-attachments/assets/f7a18064-39c8-4bf1-9336-2c8e3de408e6" />
 
+Assembly:
+<img width="1920" height="1080" alt="assembly" src="https://github.com/user-attachments/assets/6f095d7c-c157-467e-a973-2c73bf19893f" />
+
 ## PCB
 The PCBs were made using KiCad. The board contains the sockets for esp32 and screen and a 3x10 matricial keyboard using push buttons.
 
