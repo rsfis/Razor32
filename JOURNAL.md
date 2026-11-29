@@ -5,6 +5,45 @@ description: "Portable Foldable Computer"
 created_at: "2026-05-18"
 ---
 
+# 2026-11-29: Redesigned the Case
+
+**Total time spent: 2 hours**
+
+29. November
+
+### Redesigned Case
+I made in blender a new unified case design so it doesn't have a foldable lid, everything is static.
+
+Then I moved to Fusion360 and created the screw holes.
+
+![showcase1.png](https://cdn.hackclub.com/01a228af-864d-76c4-af38-9d28c6327288/showcase1.png)
+![showcase2.png](https://cdn.hackclub.com/01a228af-9d78-7497-9969-da16190fd564/showcase2.png)
+![showcase3.png](https://cdn.hackclub.com/01a228af-b052-7e43-b094-28a2e447a6fb/showcase3.png)
+![assembly.png](https://cdn.hackclub.com/01a228af-c24e-72df-9d59-591716356b89/assembly.png)
+
+# 2026-11-29: Kernel Development III
+
+**Total time spent: 4 hours**
+
+29. November 2026
+
+*This was not logged, because I forgot. *This part was made entirely using Claude.
+
+### Kernel Updates with OTA
+Today, I made a system that updates the ESP32 firmware and the microSD contents based on a release from the project's GitHub repository.
+
+The system uses the ESP32 OTA mechanism, which keeps two firmware partitions to switch between versions. Partition 0 is the currently running firmware. To update, the kernel downloads the firmware binary (razoros_firmware.bin) from the latest GitHub release and writes it to the other partition. The system then restarts, booting from the new partition, which now holds the latest version.
+
+The download goes through the microSD first: the kernel saves the files to /update, and only then writes the firmware to flash from the SD card, so the critical step doesn't depend on the network. During the update, the Lua VM is closed and the kernel takes over the display to show a progress bar.
+
+When a release also changes the microSD contents, it includes an optional razoros_microsd.zip. The zip is downloaded together with the firmware, but it is extracted on the next boot, after the restart. Regular files are overwritten, except in /usr/, where existing files are never overwritten. The .json files in /usr/ and /boot/ are merged instead: only the missing keys are added, so the user's settings are kept.
+
+An update is only offered if the release version is newer than the running one, and the user always confirms it with a popup ([Y] to update, [N] for later). The check runs once per Wi-Fi connection, after the time is synchronized, and also once during boot.
+
+If something goes wrong before the new firmware is written (no Wi-Fi, a truncated download, an invalid image), the kernel deletes the temporary files from the SD and restarts, so the system keeps running the current version, since the partition was never switched. There is no automatic rollback yet if a firmware that was written correctly turns out to be faulty.
+
+![image.png](https://cdn.hackclub.com/01a2289a-ba41-72ca-b113-e75d914185b3/image.png)
+
 # 2026-11-25: Kernel Development II
 
 **Total time spent: 15 hours**
@@ -21,7 +60,7 @@ It was entirely inspired on the Nintendo 64 style, and it has pretty similar lim
 ### Limits:
 - Textures max 128x128 (recommended is 64x64 or 32x32)
 - Models Skeletons max amount of bones: 48
-- Scene max recommended triangles: 3500 triangles
+- Scene max recommended triangles: 3500 triangles at 25FPS with texture filtering
 - Intern Resolution: 240x160
 - Output Upscaled Resolution: 480x320
 - Models accepted: .rzobj (convertion tool in firmware folder)
@@ -286,12 +325,12 @@ Now I have all the hardware assembled required, we can proceed with the kernel/f
 # Tasks
 Since the ESP32 has 2 cores, I can split the tasks with priorities using the FreeRTOS library and the xTaskCreatePinnedToCore.
 For now there are the following tasks:
-"Kernel" -> The main task. It is the kernel itself, as defined above. Manages the current Lua VM and keyboard, mainly shortcuts, like changing keyboard layouts, capslock and quit current app and return to HOME. And it also manages Toast notifications.
-"Wifi" -> Manages Wifi and HTTPS requests
-"BLE" -> Manages Bluetooth and wireless mouse connection
-"R3DBLIT" -> Manages the 3D drawing and blit to the screen (Explained later)
-"r3d_raster" -> Rasterizes the 3D scene (Explained later)
-"LUA_APP" -> The current App opened
+- "Kernel" -> The main task. It is the kernel itself, as defined above. Manages the current Lua VM and keyboard, mainly shortcuts, like changing keyboard layouts, capslock and quit current app and return to HOME. And it also manages Toast notifications.
+- "Wifi" -> Manages Wifi and HTTPS requests
+- "BLE" -> Manages Bluetooth and wireless mouse connection
+- "R3DBLIT" -> Manages the 3D drawing and blit to the screen (Explained later)
+- "r3d_raster" -> Rasterizes the 3D scene (Explained later)
+- "LUA_APP" -> The current App opened
 
 As I've already documented, the kernel already has basic OS functions, Sprites, Texts/Fonts glyphs, basic shapes drawing functions.
 
