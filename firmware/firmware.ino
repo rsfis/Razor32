@@ -4191,8 +4191,11 @@ static int32_t gFiltLim = (int32_t)(TEXFILTER_MAXSTEP * 65536.0f);   // SEM EFEI
 #ifndef MODEL_SINGLE_SIDED_DEFAULT
 #define MODEL_SINGLE_SIDED_DEFAULT 1      // 1 = ignora o flag "dupla-face" (RZM_DOUBLE) dos meshlets do arquivo. model:setDoubleSided(true) volta a respeitá-lo
 #endif
+#ifndef MODEL_FORCE_PSRAM
+#define MODEL_FORCE_PSRAM 1  // 1 = TODOS os dados de modelo (vertices, skin vertices, texturas, ossos, keyframes, pose/anim, arrays por quadro)
+#endif                       // ficam so na PSRAM: nada de allocFast(hot) nem promoteFrameData/promoteTextures movendo pra internal RAM. 0 = comportamento antigo
 #ifndef PROMOTE_TEXTURES
-#define PROMOTE_TEXTURES 1  // promove texturas mais usadas para internal RAM, respeitando PROMOTE_RESERVE
+#define PROMOTE_TEXTURES (!MODEL_FORCE_PSRAM)  // promove texturas mais usadas para internal RAM, respeitando PROMOTE_RESERVE
 #endif
 #ifndef PROMOTE_RESERVE
 #define PROMOTE_RESERVE (32 * 1024)   // internal RAM que SEMPRE sobra depois de promover texturas/arrays por quadro
@@ -4474,7 +4477,7 @@ static void* allocFast(size_t bytes, const char* name, bool hot) {
   void* p = nullptr;
   const char* where = "internal RAM";
 #if !FORCE_PSRAM
-  if (hot && heap_caps_get_free_size(MALLOC_CAP_INTERNAL) > bytes + INTERNAL_RESERVE)
+  if (!MODEL_FORCE_PSRAM && hot && heap_caps_get_free_size(MALLOC_CAP_INTERNAL) > bytes + INTERNAL_RESERVE)
     p = heap_caps_malloc(bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
 #endif
   if (!p) { p = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT); where = "PSRAM"; }
@@ -5364,6 +5367,9 @@ static void mbRun(MeshletBuild& b, const RzMesh* rm, uint32_t meshCount) {
 // tenta mover um bloco da PSRAM p/ internal RAM (só se sobrar PROMOTE_RESERVE depois). Devolve o ponteiro novo (ou o antigo).
 static void* moveInternal(void* p, size_t bytes) {
   if (!p || !bytes) return p;
+#if MODEL_FORCE_PSRAM
+  return p;   // dados de modelo ficam sempre na PSRAM
+#endif
   if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) <= bytes + PROMOTE_RESERVE) return p;
   void* q = heap_caps_malloc(bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
   if (!q) return p;
@@ -6274,6 +6280,10 @@ struct Model {
   // mestre e as faixas tocam o tempo todo (pequenos), se sobrar espaço. Chame 1x por modelo, no setup().
   void promoteFrameData() {
     if (mlCount <= 0) return;
+#if MODEL_FORCE_PSRAM
+    Serial.printf("  per-frame arrays (%d meshlets) + skin vertices (%d): PSRAM (MODEL_FORCE_PSRAM)\n", mlCount, poolV);
+    return;
+#endif
     const size_t n = (size_t)mlCount;
     uint16_t* v0 = vis;
     vflag = (uint8_t*) moveInternal(vflag, n);
@@ -6295,6 +6305,7 @@ struct Model {
   // sobrar PROMOTE_RESERVE. A cache de dados da PSRAM é pequena; textura em internal RAM não sofre miss.
   void promoteTextures() {
 #if !PROMOTE_TEXTURES
+    Serial.printf("  texturas: todas na PSRAM (%d)\n", texCount);
     return;                       // desligado: texturas permanecem na PSRAM
 #endif
     if (!texs || texCount <= 0 || mlCount <= 0) return;
