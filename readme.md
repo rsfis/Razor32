@@ -7,6 +7,7 @@
 
 <h3 align="center">
   Being only 14x6x5cm, Razor32 is a complete computer with Firmware, OS and Apps.
+  Disconnect from AI. Reconnect with own computing thinking.
 </h3>
 
 ## Features
