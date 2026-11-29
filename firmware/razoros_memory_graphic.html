@@ -36,11 +36,13 @@
 <body>
 <main>
   <h1>RazorOS: internal heap map</h1>
-  <p class="sub">ESP32-S3 internal RAM, 330 KB total heap. Pick a moment of the boot/runtime and hover over the slices to see the values.</p>
+  <p class="sub">ESP32-S3 internal RAM, ≈0.27 MB (276.5 KB) total heap. Pick a moment of the boot/runtime and hover over the slices to see the values.</p>
 
   <div class="controls">
     <div class="row"><label>Moment</label>
       <div class="seg" id="seg" role="group" aria-label="Measurement moment"></div></div>
+    <div class="row"><label>Radios</label>
+      <div class="seg" id="rad" role="group" aria-label="Radios"></div></div>
   </div>
 
   <div class="chart"><canvas id="pie" role="img" aria-label="Pie chart of the RazorOS internal heap composition at the selected moment">RazorOS internal heap composition.</canvas></div>
@@ -52,14 +54,16 @@
       <tr><th>Event</th><th>Free</th><th>Largest block</th></tr>
       <tr><td>OTA check during boot (Wi-Fi on, before the display engine and the tasks)</td><td>170,908</td><td>126,964</td></tr>
       <tr><td>Lua VM start (boot complete)</td><td>163,172</td><td>–</td></tr>
-      <tr><td>End of sys.lua (VM shutting down → after)</td><td>157,616 → 163,720</td><td>–</td></tr>
+      <tr><td>Home (sys.lua) readout on the device, Bluetooth and Wi-Fi off: <code>RAM Length (Heap)</code> / <code>Available RAM</code></td><td>0.14 MB (of 0.27 MB)</td><td>–</td></tr>
+      <tr><td>End of sys.lua in the log (VM shutting down → after)</td><td>157,616 → 163,720</td><td>–</td></tr>
       <tr><td>test_3d: <code>R3D init</code>, before the buffers</td><td>163,720</td><td>86,004</td></tr>
-      <tr><td>test_3d: <code>R3D ready</code></td><td>80,884</td><td>–</td></tr>
+      <tr><td>test_3d: <code>R3D ready</code></td><td>80,620</td><td>–</td></tr>
     </table>
-    <p><b>Measured:</b> z-buffer 76,800 B (240×160×2, internal RAM), total cost of <code>r3dInit</code> = 163,720 − 80,884 = 82,836 B, internal allocations of sys.lua = 6,104 B (157,616 → 163,720). test_3d uses no internal RAM before <code>r3dInit</code> (its free heap equals the free heap at program start).</p>
-    <p><b>Calculated from the code:</b> display DMA (<code>DMA_CHUNK_PIXELS</code> 3840 px × 2 B × 2 = 15,360 B, reused by the 3D engine); requested stacks: KERNEL 12,288, LUA_APP 8,192, WIFI_MGR 8,192, BLE_MOUSE 8,192, BLIT 5,120 and R3DBLIT 4,096 (3D only). The rest of <code>r3dInit</code> (82,836 − 76,800 − 4,096 = 1,940 B) is TCB, queues and tables. Not counted: the boot task stack (6,144 B) and the loopTask (8 KB), both already deleted; OTA_CHECK (12 KB), which runs inside KERNEL; r3d_raster (8 KB), because <code>RENDER_DUALCORE</code> is 0.</p>
+    <p><b>Measured:</b> z-buffer 76,800 B (240×160×2, internal RAM), total cost of <code>r3dInit</code> = 163,720 − 80,620 = 83,100 B, internal allocations of sys.lua = 6,104 B (157,616 → 163,720). test_3d uses no internal RAM before <code>r3dInit</code> (its free heap equals the free heap at program start).</p>
+    <p><b>Calculated from the code:</b> display DMA (<code>DMA_CHUNK_PIXELS</code> 3840 px × 2 B × 2 = 15,360 B, reused by the 3D engine); requested stacks: KERNEL 12,288, LUA_APP 8,192, WIFI_MGR 8,192, BLE_MOUSE 8,192, BLIT 5,120 and R3DBLIT 4,096 (3D only). The rest of <code>r3dInit</code> (83,100 − 76,800 − 4,096 = 2,204 B) is TCB, queues and tables. Not counted: the boot task stack (6,144 B) and the loopTask (8 KB), both already deleted; OTA_CHECK (12 KB), which runs inside KERNEL; r3d_raster (8 KB), because <code>RENDER_DUALCORE</code> is 0.</p>
     <p><b>Outside internal RAM:</b> 2D frame buffers, toast, 3D color A/B (they fell back to PSRAM: with the z-buffer in place the largest remaining block was ~9 KB), models, textures and the Lua VM heap (<code>MODEL_FORCE_PSRAM</code> = 1). The <code>StaticJsonDocument</code>s (3 × 2 KB) and the <code>gCmdBuf</code> arrays are static memory (.bss), which is already outside the heap total, so they are not in the pie.</p>
-    <p><b>Estimated:</b> Wi-Fi, BLE (NimBLE), IDF/FreeRTOS, SD/FATFS, the display driver and TCBs use typical values. The 330 KB total is fixed; "System (difference)" is whatever is left after subtracting everything else from it.</p>
+    <p><b>Radio toggles:</b> the reference is the Home readout (0.14 MB free) with Bluetooth and Wi-Fi off. Turning a radio on moves its cost out of "Free". The costs are estimates: Bluetooth ≈ 22 KB (guess) and Wi-Fi ≈ 56 KB (from the log: between the OTA check with Wi-Fi on and the Lua start the heap changed only 7,736 B despite 43,008 B of new stacks/DMA, i.e. Wi-Fi ≈ 35 KB heavier than Bluetooth). The toggles apply to every moment shown; the 3D moments use the log values, whose radio state is not recorded, as if radios were off.</p>
+    <p><b>Estimated:</b> Wi-Fi, BLE (NimBLE), IDF/FreeRTOS, SD/FATFS, the display driver and TCBs use typical values. The total comes from the on-device readout (0.27 MB, rounded to 0.01 MB, so it is really 271–282 KB; 276.5 KB is used) and the Home free heap from the same readout (0.14 MB, really 138–148 KB; 143.4 KB is used). The Home readout is ~14 KB below the 157,616 B seen in the log at the end of sys.lua (radio state not recorded there), and the system part with radios off is ~71 KB, much more than the slices I could estimate; the rest is shown as "Unaccounted (difference)".</p>
   </div>
 </main>
 
@@ -69,7 +73,7 @@
   var css = getComputedStyle(document.documentElement);
   var $ = function (id) { return document.getElementById(id); };
   var KB = 1024;
-  var TOTAL_KB = 330;
+  var TOTAL_KB = 0.27 * 1024;   // on-device readout: RAM Length (Heap) 0.27 MB
 
   var STATES = [
     { id: '3d',   name: '3D running (R3D ready)' },
@@ -79,14 +83,15 @@
   var cur = '3d';
 
   var system = [
-    ['Wi-Fi (driver, lwIP, buffers)', 44, '#5f5e5a', 'estimated'],
-    ['BLE (NimBLE host + controller)', 38, '#76746e', 'estimated'],
-    ['IDF, FreeRTOS and system tasks', 18, '#898781', 'estimated'],
+    ['IDF, FreeRTOS and system tasks', 17, '#898781', 'estimated'],
     ['SD / FATFS', 4, '#aeaca4', 'estimated'],
     ['Display driver (LovyanGFX) and queues', 4, '#c3c2b7', 'estimated'],
     ['Kernel task TCBs', 2.4, '#d3d1c7', 'estimated']
   ];
   var sysFixed = system.reduce(function (a, p) { return a + p[1]; }, 0);
+
+  var BLE_KB = 22, WIFI_KB = 56.4;   // cost of turning each radio on
+  var ble = false, wifi = false;     // on-device Home readout: 0.14 MB free with both radios off
 
   function build(total, st) {
     var stacks = [
@@ -97,24 +102,35 @@
       ['BLIT stack (2D)', 5120 / KB, '#f9d3bf', 'calculated'],
       ['Display DMA buffers', 15360 / KB, '#eda100', 'calculated']
     ];
-    var g3d = [], lua = [], freeItems;
+    var g3d = [], lua = [], freeItems, freeRef;
     if (st === '3d') {
       g3d = [['3D z-buffer', 76800 / KB, '#0c447c', 'measured'],
              ['R3DBLIT stack', 4096 / KB, '#378add', 'calculated'],
-             ['R3D TCB, queues and tables', 1940 / KB, '#85b7eb', 'measured']];
-      freeItems = [['Free heap', 80884 / KB, '#1baf7a', 'measured']];
+             ['R3D TCB, queues and tables', 2204 / KB, '#85b7eb', 'measured']];
+      freeRef = 80620 / KB;
     } else if (st === '3d0') {
-      freeItems = [['Largest contiguous block', 86004 / KB, '#1baf7a', 'measured'],
-                   ['Fragmented free', (163720 - 86004) / KB, '#7fd6b3', 'measured']];
+      freeRef = 163720 / KB;
     } else {
       lua = [['sys.lua internal allocations', 6104 / KB, '#7f77dd', 'measured']];
-      freeItems = [['Free heap', 157616 / KB, '#1baf7a', 'measured']];
+      freeRef = 0.14 * 1024;   // on-device readout in Home: Available RAM 0.14 MB
     }
-    var known = sysFixed + stacks.reduce(function (a, p) { return a + p[1]; }, 0) +
-      [g3d, lua, freeItems].reduce(function (a, g) { return a + g.reduce(function (b, p) { return b + p[1]; }, 0); }, 0);
-    var gap = total - known;
+    var sum = function (g) { return g.reduce(function (a, p) { return a + p[1]; }, 0); };
+    // reference = radios off: the leftover is the "difference" slice
+    var gap = Math.max(total - (sysFixed + sum(stacks) + sum(g3d) + sum(lua) + freeRef), 0);
+    // turning a radio on moves memory from "free" to the radio slice
+    var delta = -(ble ? BLE_KB : 0) - (wifi ? WIFI_KB : 0);
+    var freeNow = Math.max(freeRef + delta, 0);
+    if (st === '3d0') {
+      var largest = 86004 / KB, frag = Math.max(freeNow - largest, 0);
+      freeItems = [['Largest contiguous block', Math.min(largest, freeNow), '#1baf7a', 'measured'],
+                   ['Fragmented free', frag, '#7fd6b3', 'measured']];
+    } else {
+      freeItems = [['Free heap', freeNow, '#1baf7a', delta ? 'measured, adjusted' : 'measured']];
+    }
     var sysItems = system.slice();
-    if (Math.abs(gap) > 0.05) sysItems.push(['System (difference)', Math.max(gap, 0), '#888780', 'by difference']);
+    if (ble) sysItems.push(['Bluetooth on (NimBLE)', BLE_KB, '#76746e', 'estimated']);
+    if (wifi) sysItems.push(['Wi-Fi on (driver, lwIP, buffers)', WIFI_KB, '#4a4944', 'estimated']);
+    if (gap > 0.05) sysItems.push(['Unaccounted (difference)', gap, '#888780', 'by difference']);
     var groups = [['System', sysItems], ['Tasks and DMA (from the code)', stacks]];
     if (g3d.length) groups.push(['3D', g3d]);
     if (lua.length) groups.push(['Lua program', lua]);
@@ -176,7 +192,20 @@
     });
   }
 
+  function buildRad() {
+    $('rad').innerHTML = '';
+    [['Bluetooth', function () { return ble; }, function () { ble = !ble; }],
+     ['Wi-Fi', function () { return wifi; }, function () { wifi = !wifi; }]].forEach(function (r) {
+      var b = document.createElement('button');
+      b.type = 'button'; b.textContent = r[0] + ': ' + (r[1]() ? 'on' : 'off');
+      b.setAttribute('aria-pressed', r[1]() ? 'true' : 'false');
+      b.onclick = function () { r[2](); buildRad(); render(); };
+      $('rad').appendChild(b);
+    });
+  }
+
   buildSeg();
+  buildRad();
   render();
 })();
 </script>

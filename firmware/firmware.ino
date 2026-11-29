@@ -8147,10 +8147,9 @@ void registerR3D(lua_State* L) {
   Serial.println("[R3D] Registered APIs"); Serial.flush();
 }
 
-
-int l_OS_PrintMemReport(lua_State* L){
-  Serial.printf("[KERNEL] Memory Report by ");
-  Serial.printf(luaL_checkstring(L, 1));
+void PrintMemReport(){
+  Serial.println("=====================");
+  Serial.printf("[KERNEL] Memory Report");
   Serial.printf("\n");
   if (ESP.getPsramSize() > 0) {
     Serial.printf("PSRAM Length: %.2f MB\n", ESP.getPsramSize() / 1048576.0);
@@ -8163,10 +8162,12 @@ int l_OS_PrintMemReport(lua_State* L){
   Serial.printf("Available RAM: %.2f MB\n", ESP.getFreeHeap() / 1048576.0);
 
   Serial.println("=====================");
-
-  return 0;
 }
 
+int l_OS_PrintMemReport(lua_State* L){
+  PrintMemReport();
+  return 0;
+}
 
 // ===== RESGISTER EXPORTED FUNCTIONS =====
 void registerApis(lua_State* L) {
@@ -8921,6 +8922,8 @@ void setup() {
     return;
   }
 
+  PrintMemReport();
+
   // SCREEN START
   tft.init();
   tft.setRotation(1);
@@ -9097,6 +9100,9 @@ void setup() {
     NULL,
     1
   );
+
+  delay(2000);
+  PrintMemReport();
 }
 
 void loop() {
