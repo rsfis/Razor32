@@ -43,7 +43,7 @@
 //X9   47
 //X10  7
 
-#define KERNEL_VERSION "v0.6.21"
+#define KERNEL_VERSION "v0.7.0"
 
 // ----- OTA via GitHub Releases -----
 #ifndef OTA_REPO
@@ -8143,13 +8143,35 @@ int l_Render3DSetFilter(lua_State* L) {
 #define PHYS_PROFILE 0   // 1 = prints broadphase/narrowphase/solver cost once per second on Serial
 #endif
 #define PHYS_ALLOC(n) heap_caps_calloc(1, (n), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
+// "Hot" arrays (the contact lists, ~46 KB, touched by every solver iteration). Default: PSRAM like everything else, because internal RAM
+// is budgeted for Wi-Fi/BLE/TLS (OTA_TLS_MIN_FREE) and the 3D buffers. PHYS_CONTACTS_INTERNAL=1 puts them in internal RAM when
+// PHYS_INTERNAL_RESERVE bytes would still remain (falls back to PSRAM on its own).
+#ifndef PHYS_CONTACTS_INTERNAL
+#define PHYS_CONTACTS_INTERNAL 0
+#endif
+#ifndef PHYS_INTERNAL_RESERVE
+#define PHYS_INTERNAL_RESERVE (96 * 1024)
+#endif
+#if PHYS_CONTACTS_INTERNAL
+static inline void* physAllocHot(size_t n) {
+  void* p = nullptr;
+  if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) > n + PHYS_INTERNAL_RESERVE &&
+      heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) >= n)
+    p = heap_caps_calloc(1, n, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  return p ? p : PHYS_ALLOC(n);
+}
+#define PHYS_ALLOC_HOT(n) physAllocHot(n)
+#else
+#define PHYS_ALLOC_HOT(n) PHYS_ALLOC(n)
+#endif
 #define PHYS_FREE(p)  heap_caps_free(p)
 #define PHYS_NOW()    esp_timer_get_time()
 #define PHYS_YIELD()  vTaskDelay(1)      // mesh grid build: lets the idle task / watchdog breathe
 // PHYS_CORE_BEGIN ============================================================
 // Rigid-body physics: no Lua, no hardware. Needs Vec3 {x,y,z} and PHYS_ALLOC/PHYS_FREE/PHYS_NOW/PHYS_YIELD.
 // Shapes: round (sphere = capsule with no segment), box, plane, static triangle mesh (uniform grid).
-// shortcut: no CCD (fast thin-wall tunnelling), O(n^2) body broadphase (fine for <=64 bodies), no islands.
+// shortcut: no CCD (fast thin-wall tunnelling), no islands. Broadphase is an O(n^2) pair loop over per-substep CACHED AABBs, and pairs
+// where neither body can move (static / asleep / frozen) are skipped before any AABB test: cheap up to the 256-body cap.
 #define PHYS_FIXED_DT 0.016666667f
 #define PHYS_MAX_STEPS 3
 #define PHYS_MAX_CONTACTS 256
@@ -8227,6 +8249,7 @@ struct Mesh {
 struct Body {
   bool used = false, isStatic = false, kin = false, asleep = false;
   bool frozen = false;                           // auto-frozen by camera distance: behaves like a static body until the camera comes back
+  bool onlyTrigger = false;                      // sensor: detects overlaps (events / touching) but is never solid: no impulses, no wake-ups
   bool noFreeze = false;                         // opt-out of auto-freeze AND of mesh triangle culling (e.g. the player)
   uint8_t type = ROUND; uint32_t gen = 0, layer = 1;
   V p{0, 0, 0}, v{0, 0, 0}, w{0, 0, 0}, pPrev{0, 0, 0}, force{0, 0, 0}; Q q{0, 0, 0, 1}, qPrev{0, 0, 0, 1};
@@ -8240,14 +8263,15 @@ struct Body {
   bool lockP[3] = {false, false, false}, lockR[3] = {false, false, false}, lockRLocal = false;
 };
 
-struct Contact { int a, b; V n, p; float d, jn, jt0, jt1, kn, kt0, kt1, bias; V t0, t1; };
+struct Contact { int a, b; V n, p; float d, jn, jt0, jt1, kn, kt0, kt1, bias; V t0, t1; float mu; bool trig; };   // mu = sqrt(muA*muB), set in prepareContact; trig = a sensor is involved: reported, never solved
 struct Pair { int a, b; float imp; V p; };
 struct Ev { uint8_t kind; int a, b; V p; float imp; };   // kind: 0 begin, 1 end
 struct Hit { int body, tri; V p, n; float t; };
 
+struct BPBox { V mn, mx; };
 struct World {
   Body* B; int nB;
-  Contact C[PHYS_MAX_CONTACTS], P[PHYS_MAX_CONTACTS]; int nC, nP;
+  Contact *C, *P; int nC, nP;                    // C = this substep's contacts, P = previous substep's (pointers are swapped, never copied)
   Pair cur[PHYS_MAX_PAIRS], last[PHYS_MAX_PAIRS]; int nCur, nLast;
   Ev ev[PHYS_EVENTS]; int evHead, evN;
   V g; float acc; int iters, subs, cpp; int64_t budgetUs;
@@ -8255,7 +8279,9 @@ struct World {
   V cam; bool hasCam;
   bool cullOn; float cullR;                      // mesh triangle culling
   bool freezeOn; float freezeR, freezeHyst; int nFrozen;   // body auto-freeze
-  float (*Iw)[9];
+  float (*Iw)[9];                                // world-space inverse inertia, computed lazily (see iwOf)
+  uint32_t* iwStamp; uint32_t iwId;              // Iw[i] is valid for this substep iff iwStamp[i] == iwId
+  BPBox* bp; uint8_t* inact;                     // per-substep broadphase cache: AABB of each body / "cannot move" flag (static, asleep, frozen)
   uint64_t usBroad, usNarrow, usSolve;
 };
 static World* W = nullptr;
@@ -8426,15 +8452,25 @@ static void roundRound(int ia, int ib) {
   addC(ia, ib, n, (c1 + n * A.r + c2 - n * B.r) * 0.5f, rr - dist, W->nC);
 }
 
+// Minimum of a unimodal f on [0,1] by golden-section search: 1 new evaluation per iteration (ternary needs 2), so `it` iterations shrink
+// the bracket by 0.618^it for it+2 evaluations. Returns the middle of the final bracket.
+template <class F> static float goldenMin(F f, int it) {
+  const float gr = 0.61803398875f;
+  float lo = 0, hi = 1, x1 = hi - gr * (hi - lo), x2 = lo + gr * (hi - lo), f1 = f(x1), f2 = f(x2);
+  for (int i = 0; i < it; ++i) {
+    if (f1 < f2) { hi = x2; x2 = x1; f2 = f1; x1 = hi - gr * (hi - lo); f1 = f(x1); }
+    else         { lo = x1; x1 = x2; f1 = f2; x2 = lo + gr * (hi - lo); f2 = f(x2); }
+  }
+  return (lo + hi) * 0.5f;
+}
+
 static void roundBox(int ia, int ib) {
   Rd s = roundOf(W->B[ia]); Bx x = boxOf(W->B[ib]); V la = boxLocal(x, s.a), lb = boxLocal(x, s.b);
   auto d2f = [&](V l) { V c = boxClamp(x, l) - l; return dot(c, c); };
-  float lo = 0, hi = 1;
-  if (dot(lb - la, lb - la) > 1e-8f) for (int i = 0; i < 14; ++i) {   // distance to a convex set is convex along the segment
-    float m1 = lo + (hi - lo) / 3, m2 = hi - (hi - lo) / 3;
-    if (d2f(la + (lb - la) * m1) < d2f(la + (lb - la) * m2)) hi = m2; else lo = m1;
-  }
-  V l = la + (lb - la) * ((lo + hi) * 0.5f), cl = boxClamp(x, l), dv = l - cl; float d2 = dot(dv, dv);
+  float u = 0.5f;
+  if (dot(lb - la, lb - la) > 1e-8f)   // distance to a convex set is convex along the segment
+    u = goldenMin([&](float t) { return d2f(la + (lb - la) * t); }, 12);   // 12 golden ~ 14 ternary, half the evaluations
+  V l = la + (lb - la) * u, cl = boxClamp(x, l), dv = l - cl; float d2 = dot(dv, dv);
   if (d2 >= s.r * s.r) return;
   V nl, pw; float depth;
   if (d2 > 1e-10f) { float dd = sqrtf(d2); nl = dv * (1.0f / dd); depth = s.r - dd; pw = boxWorld(x, cl); }
@@ -8492,12 +8528,10 @@ static void roundTri(int ia, int ib, const float* t, const Mesh* m, const Rd& s,
   V a{t[0], t[1], t[2]}, b{t[3], t[4], t[5]}, c{t[6], t[7], t[8]}, N = cross(b - a, c - a); float nl = len(N);
   if (nl < 1e-9f) return;
   N = N * (1.0f / nl);   // front face = counter-clockwise, as the rasteriser's default culling
-  float lo = 0, hi = 1; V sd = s.b - s.a;
-  auto d2f = [&](float u) { V p = s.a + sd * u, d = p - closestTri(p, a, b, c); return dot(d, d); };
-  if (dot(sd, sd) > 1e-8f) for (int i = 0; i < 12; ++i) {
-    float m1 = lo + (hi - lo) / 3, m2 = hi - (hi - lo) / 3; if (d2f(m1) < d2f(m2)) hi = m2; else lo = m1;
-  }
-  V P = s.a + sd * ((lo + hi) * 0.5f), cq = closestTri(P, a, b, c), dv = P - cq; float d2 = dot(dv, dv), side = dot(P - a, N);
+  V sd = s.b - s.a; float u = 0.5f;
+  auto d2f = [&](float uu) { V p = s.a + sd * uu, d = p - closestTri(p, a, b, c); return dot(d, d); };
+  if (dot(sd, sd) > 1e-8f) u = goldenMin(d2f, 10);   // 10 golden ~ 12 ternary (0.0081 vs 0.0077 of the segment), 12 evaluations instead of 24
+  V P = s.a + sd * u, cq = closestTri(P, a, b, c), dv = P - cq; float d2 = dot(dv, dv), side = dot(P - a, N);
   if (d2 >= s.r * s.r || (m->single && side < 0)) return;
   V nrm; float depth;
   if (d2 > 1e-10f) { float dd = sqrtf(d2); nrm = dv * (1.0f / dd); depth = s.r - dd; }
@@ -8536,8 +8570,18 @@ static void boxTri(int ia, int ib, const float* t, const Mesh* m, const Bx& X, c
   (void)bestOv;
 }
 
+// true if the triangle's AABB does not touch [lo,hi]. A contact needs real penetration, so such a triangle can never touch the body
+// (the grid cells are coarse and return many triangles that are nowhere near it: this is much cheaper than the capsule search / SAT).
+static inline bool triOutsideBox(const float* t, const V& lo, const V& hi) {
+  for (int k = 0; k < 3; ++k) {
+    const float mn = fminf(t[k], fminf(t[3 + k], t[6 + k])), mx = fmaxf(t[k], fmaxf(t[3 + k], t[6 + k]));
+    if (mn > at(hi, k) || mx < at(lo, k)) return true;
+  }
+  return false;
+}
+
 static void bodyVsMesh(int ia, int ib) {
-  Body& A = W->B[ia]; Mesh* m = W->B[ib].mesh; V lo, hi; bodyAABB(A, lo, hi); int st = W->nC;
+  Body& A = W->B[ia]; Mesh* m = W->B[ib].mesh; V lo = W->bp[ia].mn, hi = W->bp[ia].mx; int st = W->nC;   // AABB cached by subStep
   // Camera-distance culling: triangles whose AABB is farther than R from the camera are ignored. The grid query box is clipped to the
   // camera's cube first (so far cells are never even visited); the per-triangle test is sphere-vs-AABB, which keeps huge triangles
   // (a floor under the camera) alive even when their centroid is far away.
@@ -8564,10 +8608,10 @@ static void bodyVsMesh(int ia, int ib) {
   };
   if (A.type == ROUND) {
     Rd s = roundOf(A);
-    meshQuery(m, lo, hi, [&](int t) { const float* f = m->tri + t * 9; if (cull && farTri(f)) return true; roundTri(ia, ib, f, m, s, st); return true; });
+    meshQuery(m, lo, hi, [&](int t) { const float* f = m->tri + t * 9; if (triOutsideBox(f, lo, hi) || (cull && farTri(f))) return true; roundTri(ia, ib, f, m, s, st); return true; });
   } else {
     Bx X = boxOf(A); V vt[8]; boxVerts(X, vt);
-    meshQuery(m, lo, hi, [&](int t) { const float* f = m->tri + t * 9; if (cull && farTri(f)) return true; boxTri(ia, ib, f, m, X, vt, st); return true; });
+    meshQuery(m, lo, hi, [&](int t) { const float* f = m->tri + t * 9; if (triOutsideBox(f, lo, hi) || (cull && farTri(f))) return true; boxTri(ia, ib, f, m, X, vt, st); return true; });
   }
   trimC(st);
 }
@@ -8575,14 +8619,10 @@ static void bodyVsMesh(int ia, int ib) {
 static void wakeBody(Body& b) { b.asleep = false; b.sleepT = 0; }
 static inline float speed2(const Body& b) { return dot(b.v, b.v) + dot(b.w, b.w) * 0.25f; }
 
-static void collide(int ia, int ib) {
+// Shape dispatch only (no sleeping / trigger logic): appends the contacts of the pair to W->C.
+static void narrow(int ia, int ib) {
   Body *A = &W->B[ia], *B = &W->B[ib];
   if (A->type > B->type) { int t = ia; ia = ib; ib = t; A = &W->B[ia]; B = &W->B[ib]; }
-  const bool pa = A->isStatic || A->asleep || A->frozen, pb = B->isStatic || B->asleep || B->frozen;   // frozen: immovable, never woken
-  if (pa && pb) return;
-  if (A->asleep && !B->isStatic && speed2(*B) > PHYS_SLEEP_V2) wakeBody(*A);
-  if (B->asleep && !A->isStatic && speed2(*A) > PHYS_SLEEP_V2) wakeBody(*B);
-  if (A->asleep && B->asleep) return;
   const int st = W->nC;
   switch (A->type * 4 + B->type) {
     case ROUND * 4 + ROUND: roundRound(ia, ib); break;
@@ -8595,22 +8635,69 @@ static void collide(int ia, int ib) {
   }
   trimC(st);
 }
+static void collide(int ia, int ib) {
+  Body *A = &W->B[ia], *B = &W->B[ib];
+  const bool trig = A->onlyTrigger || B->onlyTrigger;
+  if (A->type > B->type) { int t = ia; ia = ib; ib = t; A = &W->B[ia]; B = &W->B[ib]; }
+  const bool pa = A->isStatic || A->asleep || A->frozen, pb = B->isStatic || B->asleep || B->frozen;   // frozen: immovable, never woken
+  if (trig) {
+    // a sensor must keep reporting a sleeping body inside it, so only static/frozen pairs are skipped; and it never wakes anybody
+    if ((A->isStatic || A->frozen) && (B->isStatic || B->frozen)) return;
+  } else {
+    if (pa && pb) return;
+    if (A->asleep && !B->isStatic && speed2(*B) > PHYS_SLEEP_V2) wakeBody(*A);
+    if (B->asleep && !A->isStatic && speed2(*A) > PHYS_SLEEP_V2) wakeBody(*B);
+    if (A->asleep && B->asleep) return;
+  }
+  const int st = W->nC;
+  narrow(ia, ib);
+  if (trig) for (int i = st; i < W->nC; ++i) W->C[i].trig = true;
+}
+// True when the two bodies overlap right now (shapes in contact, penetration > 0). Works for solid and trigger bodies, awake or asleep,
+// independent of step timing: it runs the narrowphase on the current poses into the free tail of the contact array and discards it.
+static bool touching(int ia, int ib) {
+  if (!W || ia == ib || ia < 0 || ib < 0 || ia >= W->nB || ib >= W->nB || !W->B[ia].used || !W->B[ib].used) return false;
+  const Body &A = W->B[ia], &B = W->B[ib];
+  if (A.type >= PLANE && B.type >= PLANE) return false;
+  V amn, amx, bmn, bmx; bodyAABB(A, amn, amx); bodyAABB(B, bmn, bmx);
+  if (amn.x > bmx.x || bmn.x > amx.x || amn.y > bmx.y || bmn.y > amx.y || amn.z > bmx.z || bmn.z > amx.z) return false;
+  const int st = W->nC;
+  if (st >= PHYS_MAX_CONTACTS) {   // scratch space exhausted (extreme scene): fall back to the pair list of the last substep
+    for (int k = 0; k < W->nLast; ++k) if ((W->last[k].a == ia && W->last[k].b == ib) || (W->last[k].a == ib && W->last[k].b == ia)) return true;
+    return false;
+  }
+  narrow(ia, ib);
+  const bool hit = W->nC > st; W->nC = st; return hit;
+}
 
 // ---------------------------------------------------------------- solver
 static void invInertiaWorld(const Body& b, float* o) {
-  if (b.frozen) { for (int i = 0; i < 9; ++i) o[i] = 0.0f; return; }
-  V iv = b.invI; V ax[3] = {qrot(b.q, V{1, 0, 0}), qrot(b.q, V{0, 1, 0}), qrot(b.q, V{0, 0, 1})};
+  // invMass == 0 (static, kinematic, mass <= 0) always has invI == 0 too, so the matrix is zero: skip the maths
+  if (b.frozen || b.invMass == 0) { for (int i = 0; i < 9; ++i) o[i] = 0.0f; return; }
+  V iv = b.invI;
+  // the 3 rotated axes straight from the quaternion (same result as 3 qrot calls, with the products shared)
+  const float x = b.q.x, y = b.q.y, z = b.q.z, w = b.q.w;
+  const float xx = x * x, yy = y * y, zz = z * z, xy = x * y, xz = x * z, yz = y * z, wx = w * x, wy = w * y, wz = w * z;
+  const V ax[3] = {V{1 - 2 * (yy + zz), 2 * (xy + wz), 2 * (xz - wy)},
+                   V{2 * (xy - wz), 1 - 2 * (xx + zz), 2 * (yz + wx)},
+                   V{2 * (xz + wy), 2 * (yz - wx), 1 - 2 * (xx + yy)}};
   if (b.lockRLocal) for (int k = 0; k < 3; ++k) if (b.lockR[k]) at(iv, k) = 0;
   for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) {
     float s = 0; for (int k = 0; k < 3; ++k) s += at(ax[k], r) * at(iv, k) * at(ax[k], c);
     o[r * 3 + c] = (!b.lockRLocal && (b.lockR[r] || b.lockR[c])) ? 0.0f : s;
   }
 }
+// Iw[i] on demand: only bodies that actually appear in a contact pay for it (before: every body, every substep). The orientation does not
+// change between the start of the substep and the integration at its end, so the value equals the old eager one.
+static const float* iwOf(int i) {
+  if (W->iwStamp[i] != W->iwId) { invInertiaWorld(W->B[i], W->Iw[i]); W->iwStamp[i] = W->iwId; }
+  return W->Iw[i];
+}
 static inline V mulI(const float* m, V v) { return {m[0] * v.x + m[1] * v.y + m[2] * v.z, m[3] * v.x + m[4] * v.y + m[5] * v.z, m[6] * v.x + m[7] * v.y + m[8] * v.z}; }
 static inline V invMassV(const Body& b) { float m = b.frozen ? 0.0f : b.invMass; return {b.lockP[0] ? 0 : m, b.lockP[1] ? 0 : m, b.lockP[2] ? 0 : m}; }
 static inline V mulc(V a, V b) { return {a.x * b.x, a.y * b.y, a.z * b.z}; }
 
-static void applyImp(int i, V J, V r, float sgn) {   // sgn +1 on b, -1 on a
+static void applyImp(int i, V J, V r, float sgn) {   // sgn +1 on b, -1 on a. W->Iw[i] is valid: prepareContact calls iwOf for both bodies of every contact
   Body& b = W->B[i]; if (b.invMass == 0 || b.frozen) return;
   b.v = b.v + mulc(invMassV(b), J) * sgn; b.w = b.w + mulI(W->Iw[i], cross(r, J)) * sgn;
 }
@@ -8620,9 +8707,11 @@ static void prepareContact(Contact& c, float h) {
   Body &A = W->B[c.a], &B = W->B[c.b]; V rA = c.p - A.p, rB = c.p - B.p, n = c.n;
   V t0 = fabsf(n.x) > 0.7f ? cross(n, V{0, 1, 0}) : cross(n, V{1, 0, 0}); c.t0 = norm(t0); c.t1 = cross(n, c.t0);
   V ia = invMassV(A), ib = invMassV(B);
+  const float *IwA = iwOf(c.a), *IwB = iwOf(c.b);
+  c.mu = sqrtf(A.mu * B.mu);   // was recomputed on every solver iteration
   auto eff = [&](V d) {
     V ra = cross(rA, d), rb = cross(rB, d);
-    return dot(d, mulc(d, ia)) + dot(d, mulc(d, ib)) + dot(cross(mulI(W->Iw[c.a], ra), rA), d) + dot(cross(mulI(W->Iw[c.b], rb), rB), d);
+    return dot(d, mulc(d, ia)) + dot(d, mulc(d, ib)) + dot(cross(mulI(IwA, ra), rA), d) + dot(cross(mulI(IwB, rb), rB), d);
   };
   float kn = eff(n), k0 = eff(c.t0), k1 = eff(c.t1);
   c.kn = kn > 1e-9f ? 1.0f / kn : 0; c.kt0 = k0 > 1e-9f ? 1.0f / k0 : 0; c.kt1 = k1 > 1e-9f ? 1.0f / k1 : 0;
@@ -8637,7 +8726,7 @@ static void solveContact(Contact& c) {
   if (c.kn == 0) return;
   float vn = dot(velAt(B, rB) - velAt(A, rA), c.n), l = c.kn * (c.bias - vn), old = c.jn;
   c.jn = fmaxf(old + l, 0); l = c.jn - old; V J = c.n * l; applyImp(c.a, J, rA, -1); applyImp(c.b, J, rB, +1);
-  float lim = sqrtf(A.mu * B.mu) * c.jn;
+  float lim = c.mu * c.jn;
   V dv = velAt(B, rB) - velAt(A, rA);
   float o0 = c.jt0, o1 = c.jt1;
   c.jt0 = clampf(o0 - c.kt0 * dot(dv, c.t0), -lim, lim);
@@ -8654,18 +8743,27 @@ static void pushEvent(uint8_t kind, const Pair& p) {
 static void updateEvents() {
   W->nCur = 0;
   for (int i = 0; i < W->nC; ++i) {
-    Contact& c = W->C[i]; int k = 0;
-    while (k < W->nCur && !(W->cur[k].a == c.a && W->cur[k].b == c.b)) ++k;
-    if (k == W->nCur) { if (k >= PHYS_MAX_PAIRS) continue; W->cur[k] = {c.a, c.b, 0, c.p}; W->nCur++; }
+    Contact& c = W->C[i];
+    // contacts of one pair are contiguous (pairs are generated in (i,j) order), so the pair is almost always the last entry: O(1) hit
+    int k = W->nCur - 1;
+    if (k < 0 || !(W->cur[k].a == c.a && W->cur[k].b == c.b)) {
+      k = 0; while (k < W->nCur && !(W->cur[k].a == c.a && W->cur[k].b == c.b)) ++k;
+      if (k == W->nCur) { if (k >= PHYS_MAX_PAIRS) continue; W->cur[k] = {c.a, c.b, 0, c.p}; W->nCur++; }
+    }
     W->cur[k].imp += c.jn; W->cur[k].p = c.p;
   }
-  for (int i = 0; i < W->nCur; ++i) {
-    int k = 0; while (k < W->nLast && !(W->last[k].a == W->cur[i].a && W->last[k].b == W->cur[i].b)) ++k;
-    if (k == W->nLast) pushEvent(0, W->cur[i]);
-  }
-  for (int i = 0; i < W->nLast; ++i) {
-    int k = 0; while (k < W->nCur && !(W->cur[k].a == W->last[i].a && W->cur[k].b == W->last[i].b)) ++k;
-    if (k == W->nCur && W->B[W->last[i].a].used && W->B[W->last[i].b].used) pushEvent(1, W->last[i]);
+  // steady state (same pairs in the same order as last substep): no begin/end events possible, skip the two quadratic diffs
+  bool same = (W->nCur == W->nLast);
+  for (int i = 0; same && i < W->nCur; ++i) same = (W->cur[i].a == W->last[i].a && W->cur[i].b == W->last[i].b);
+  if (!same) {
+    for (int i = 0; i < W->nCur; ++i) {
+      int k = 0; while (k < W->nLast && !(W->last[k].a == W->cur[i].a && W->last[k].b == W->cur[i].b)) ++k;
+      if (k == W->nLast) pushEvent(0, W->cur[i]);
+    }
+    for (int i = 0; i < W->nLast; ++i) {
+      int k = 0; while (k < W->nCur && !(W->cur[k].a == W->last[i].a && W->cur[k].b == W->last[i].b)) ++k;
+      if (k == W->nCur && W->B[W->last[i].a].used && W->B[W->last[i].b].used) pushEvent(1, W->last[i]);
+    }
   }
   memcpy(W->last, W->cur, sizeof(Pair) * W->nCur); W->nLast = W->nCur;
 }
@@ -8679,27 +8777,42 @@ static void subStep(float h) {
     b.w = b.w * (1.0f / (1.0f + 0.5f * h));
   }
   int64_t t0 = PHYS_NOW();
-  memcpy(W->P, W->C, sizeof(Contact) * W->nC); W->nP = W->nC; W->nC = 0;
-  for (int i = 0; i < n; ++i) { if (B[i].used) invInertiaWorld(B[i], W->Iw[i]); }
+  { Contact* t = W->C; W->C = W->P; W->P = t; }   // swap instead of copying ~22KB of contacts
+  W->nP = W->nC; W->nC = 0;
+  if (++W->iwId == 0) { memset(W->iwStamp, 0, sizeof(uint32_t) * W->nB); W->iwId = 1; }   // invalidate the lazy Iw cache
+  // one AABB per body per substep (before: recomputed for every (i,j) pair) + "both inactive" flag
   for (int i = 0; i < n; ++i) {
-    if (!B[i].used) continue; V amn, amx; bodyAABB(B[i], amn, amx);
+    if (!B[i].used) continue;
+    bodyAABB(B[i], W->bp[i].mn, W->bp[i].mx);
+    W->inact[i] = ((B[i].isStatic || B[i].asleep || B[i].frozen) && !B[i].onlyTrigger) ? 1 : 0;
+  }
+  for (int i = 0; i < n; ++i) {
+    if (!B[i].used) continue;
     for (int j = i + 1; j < n; ++j) {
-      if (!B[j].used || (B[i].type >= PLANE && B[j].type >= PLANE)) continue;
-      V bmn, bmx; bodyAABB(B[j], bmn, bmx);
+      if (!B[j].used) continue;
+      if (W->inact[i] && W->inact[j]) continue;   // collide() would return immediately (also covers plane/mesh vs plane/mesh: always static)
+      const V &amn = W->bp[i].mn, &amx = W->bp[i].mx, &bmn = W->bp[j].mn, &bmx = W->bp[j].mx;
       if (amn.x > bmx.x || bmn.x > amx.x || amn.y > bmx.y || bmn.y > amx.y || amn.z > bmx.z || bmn.z > amx.z) continue;
       collide(i, j);
+      W->inact[i] = ((B[i].isStatic || B[i].asleep || B[i].frozen) && !B[i].onlyTrigger) ? 1 : 0;   // collide() may have woken either body
+      W->inact[j] = ((B[j].isStatic || B[j].asleep || B[j].frozen) && !B[j].onlyTrigger) ? 1 : 0;
     }
   }
   int64_t t1 = PHYS_NOW(); W->usBroad += (uint64_t)(t1 - t0);
-  for (int i = 0; i < W->nC; ++i) {   // warm start from the previous step's matching contact
-    Contact& c = W->C[i];
-    for (int k = 0; k < W->nP; ++k) {
+  // warm start: contacts of both arrays are grouped by pair in ascending (a,b) order... but collide() may swap a/b by shape type,
+  // so the key is the unordered pair; the merge-walk only needs the previous array to be grouped the same way. A miss only loses warm start.
+  const uint32_t nBu = (uint32_t)W->nB; int pk = 0;
+  auto keyOf = [nBu](const Contact& c) { uint32_t lo = (uint32_t)(c.a < c.b ? c.a : c.b), hi = (uint32_t)(c.a < c.b ? c.b : c.a); return lo * nBu + hi; };
+  for (int i = 0; i < W->nC; ++i) {
+    Contact& c = W->C[i]; const uint32_t key = keyOf(c);
+    while (pk < W->nP && keyOf(W->P[pk]) < key) ++pk;
+    for (int k = pk; k < W->nP && keyOf(W->P[k]) == key; ++k) {
       Contact& o = W->P[k]; V d = o.p - c.p;
       if (o.a == c.a && o.b == c.b && dot(d, d) < 0.01f) { c.jn = o.jn; c.jt0 = o.jt0; c.jt1 = o.jt1; break; }
     }
-    prepareContact(c, h);
+    if (!c.trig) prepareContact(c, h);   // sensor contacts are only reported (events / touching), never solved
   }
-  for (int it = 0; it < W->iters; ++it) for (int i = 0; i < W->nC; ++i) solveContact(W->C[i]);
+  for (int it = 0; it < W->iters; ++it) for (int i = 0; i < W->nC; ++i) if (!W->C[i].trig) solveContact(W->C[i]);
   W->usSolve += (uint64_t)(PHYS_NOW() - t1);
   for (int i = 0; i < n; ++i) {
     Body& b = B[i]; if (!b.used || b.isStatic || b.asleep || b.frozen) continue;
@@ -8760,14 +8873,20 @@ static void setQuality(int level) {   // 0 low, 1 medium, 2 high
 static void shutdown() {
   if (!W) return;
   for (int i = 0; i < W->nB; ++i) if (W->B[i].used) freeMesh(W->B[i].mesh);
-  PHYS_FREE(W->B); PHYS_FREE(W->Iw); PHYS_FREE(W); W = nullptr;
+  PHYS_FREE(W->B); PHYS_FREE(W->Iw); PHYS_FREE(W->C); PHYS_FREE(W->P);
+  PHYS_FREE(W->iwStamp); PHYS_FREE(W->bp); PHYS_FREE(W->inact); PHYS_FREE(W); W = nullptr;
 }
 static bool init(int maxBodies, V g, int quality) {
   shutdown();
   W = (World*)PHYS_ALLOC(sizeof(World)); if (!W) return false;
   memset(W, 0, sizeof(World));
   W->B = (Body*)PHYS_ALLOC(sizeof(Body) * maxBodies); W->Iw = (float(*)[9])PHYS_ALLOC(sizeof(float) * 9 * maxBodies);
-  if (!W->B || !W->Iw) { shutdown(); return false; }
+  W->C = (Contact*)PHYS_ALLOC_HOT(sizeof(Contact) * PHYS_MAX_CONTACTS);
+  W->P = (Contact*)PHYS_ALLOC_HOT(sizeof(Contact) * PHYS_MAX_CONTACTS);
+  W->iwStamp = (uint32_t*)PHYS_ALLOC(sizeof(uint32_t) * maxBodies);
+  W->bp = (BPBox*)PHYS_ALLOC(sizeof(BPBox) * maxBodies);
+  W->inact = (uint8_t*)PHYS_ALLOC(maxBodies);
+  if (!W->B || !W->Iw || !W->C || !W->P || !W->iwStamp || !W->bp || !W->inact) { shutdown(); return false; }
   for (int i = 0; i < maxBodies; ++i) new (&W->B[i]) Body();
   W->nB = maxBodies; W->g = g; setQuality(quality);
   W->hasCam = false; W->cullOn = true; W->cullR = PHYS_MESH_CULL_RADIUS;
@@ -9033,6 +9152,7 @@ static int l_Physics_NewBody(lua_State* L) {
   if (b.type != phys::MESH && physVec(L, 1, "pos", v)) b.p = v;
   if (physVec(L, 1, "rot", v)) b.q = phys::qFromEuler(v);
   physVec(L, 1, "shapeOffset", b.off);
+  b.onlyTrigger = physBool(L, 1, "onlyTrigger", false);
   physBool3(L, 1, "lockPos", b.lockP); physBool3(L, 1, "lockRot", b.lockR);
   phys::setMass(b, physNum(L, 1, "mass", 1.0f));
   int i = phys::addBody(b);
@@ -9084,6 +9204,14 @@ static int l_body_setAutoFreeze(lua_State* L) {
   return 0;
 }
 static int l_body_getAutoFreeze(lua_State* L) { lua_pushboolean(L, !physBody(L, 1).noFreeze); return 1; }
+// body:setTrigger(bool) / body:isTrigger(): onlyTrigger bodies are sensors: they report overlaps (Physics_PollEvents, touching) but are never solid
+static int l_body_setTrigger(lua_State* L) { physBody(L, 1).onlyTrigger = lua_toboolean(L, 2) != 0; return 0; }
+static int l_body_isTrigger(lua_State* L) { lua_pushboolean(L, physBody(L, 1).onlyTrigger); return 1; }
+// Physics_Touching(a, b) / a:isTouching(b): true while the two rigidbodies overlap (solid or trigger, awake or asleep)
+static int l_Physics_Touching(lua_State* L) {
+  int ia, ib; physBody(L, 1, &ia); physBody(L, 2, &ib);
+  lua_pushboolean(L, phys::touching(ia, ib)); return 1;
+}
 static int l_body_isFrozen(lua_State* L) { lua_pushboolean(L, physBody(L, 1).frozen); return 1; }
 static int l_body_sleep(lua_State* L) { phys::Body& b = physBody(L, 1); if (!b.kin) { b.asleep = true; b.v = b.w = phys::V{0, 0, 0}; } return 0; }
 static int l_body_wake(lua_State* L) { phys::wakeBody(physBody(L, 1)); return 0; }
@@ -9331,12 +9459,13 @@ static void registerPhysics(lua_State* L) {
     {"setBindFlags", l_body_setBindFlags}, {"setLockPosition", l_body_setLockPosition}, {"setLockRotation", l_body_setLockRotation},
     {"setLockRotationSpace", l_body_setLockRotationSpace}, {"setLocks", l_body_setLocks}, {"lockAll", l_body_lockAll},
     {"unlockAll", l_body_unlockAll}, {"setAutoFreeze", l_body_setAutoFreeze}, {"getAutoFreeze", l_body_getAutoFreeze},
-    {"isFrozen", l_body_isFrozen}, {nullptr, nullptr}};
+    {"isFrozen", l_body_isFrozen}, {"setTrigger", l_body_setTrigger}, {"isTrigger", l_body_isTrigger},
+    {"isTouching", l_Physics_Touching}, {nullptr, nullptr}};
   luaL_setfuncs(L, M, 0); lua_setfield(L, -2, "__index"); lua_pop(L, 1);
   lua_register(L, "Physics_Init", l_Physics_Init); lua_register(L, "Physics_Step", l_Physics_Step);
   lua_register(L, "Physics_SetGravity", l_Physics_SetGravity); lua_register(L, "Physics_NewBody", l_Physics_NewBody);
   lua_register(L, "Physics_Raycast", l_Physics_Raycast); lua_register(L, "Physics_ScreenToRay", l_Physics_ScreenToRay);
-  lua_register(L, "Physics_PollEvents", l_Physics_PollEvents); lua_register(L, "Physics_DebugDraw", l_Physics_DebugDraw);
+  lua_register(L, "Physics_Touching", l_Physics_Touching); lua_register(L, "Physics_PollEvents", l_Physics_PollEvents); lua_register(L, "Physics_DebugDraw", l_Physics_DebugDraw);
   lua_register(L, "Physics_SetQuality", l_Physics_SetQuality); lua_register(L, "Physics_SetBudget", l_Physics_SetBudget);
   lua_register(L, "Physics_SetMeshCull", l_Physics_SetMeshCull); lua_register(L, "Physics_GetMeshCull", l_Physics_GetMeshCull);
   lua_register(L, "Physics_SetAutoFreeze", l_Physics_SetAutoFreeze); lua_register(L, "Physics_GetAutoFreeze", l_Physics_GetAutoFreeze);
