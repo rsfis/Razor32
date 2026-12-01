@@ -7713,6 +7713,10 @@ int l_model3d_getInstanceCount(lua_State* L) {
 // Model3D.__index: "instances" returns the list; the rest comes from the methods table (upvalue 1)
 static int l_model3d_index(lua_State* L) {
   LuaModel3D* u = checkModel3D(L, 1);
+  if (lua_type(L, 2) == LUA_TSTRING && u->model && (!strcmp(lua_tostring(L, 2), "visible") || !strcmp(lua_tostring(L, 2), "isVisible"))) {
+    lua_pushboolean(L, u->model->isVisible);
+    return 1;
+  }
   if (lua_type(L, 2) == LUA_TSTRING && strcmp(lua_tostring(L, 2), "instances") == 0) {
     lua_getiuservalue(L, 1, 1);                 // list cached in the userdata itself
     if (lua_type(L, -1) != LUA_TUSERDATA) {
@@ -7730,6 +7734,18 @@ static int l_model3d_index(lua_State* L) {
   lua_pushvalue(L, 2);
   lua_gettable(L, lua_upvalueindex(1));
   return 1;
+}
+
+// Model3D.visible = bool: shows/hides the base AND all its instances (visibility never affects physics colliders)
+static int l_model3d_newindex(lua_State* L) {
+  LuaModel3D* u = checkModel3D(L, 1);
+  const char* k = luaL_checkstring(L, 2);
+  if (strcmp(k, "visible") && strcmp(k, "isVisible")) return luaL_error(L, "Model3D has no writable field '%s'", k);
+  luaL_checkany(L, 3);
+  const bool v = lua_toboolean(L, 3) != 0;
+  if (u->model) u->model->isVisible = v;
+  for (int i = 0; i < u->instCount; ++i) if (u->inst[i]) u->inst[i]->isVisible = v;
+  return 0;
 }
 
 // instances[i] (0-based) -> instance | nil
@@ -7759,7 +7775,7 @@ static int l_instlist_len(lua_State* L) {
 // instance.isVisible / methods
 static int l_inst_index(lua_State* L) {
   Model* m = checkModelPtr(L, 1);
-  if (lua_type(L, 2) == LUA_TSTRING && strcmp(lua_tostring(L, 2), "isVisible") == 0) {
+  if (lua_type(L, 2) == LUA_TSTRING && (strcmp(lua_tostring(L, 2), "isVisible") == 0 || strcmp(lua_tostring(L, 2), "visible") == 0)) {
     lua_pushboolean(L, m->isVisible);
     return 1;
   }
@@ -7772,7 +7788,7 @@ static int l_inst_index(lua_State* L) {
 static int l_inst_newindex(lua_State* L) {
   Model* m = checkModelPtr(L, 1);
   const char* k = luaL_checkstring(L, 2);
-  if (strcmp(k, "isVisible") == 0) {
+  if (strcmp(k, "isVisible") == 0 || strcmp(k, "visible") == 0) {
     luaL_checkany(L, 3);
     m->isVisible = lua_toboolean(L, 3) != 0;
     return 0;
@@ -7816,6 +7832,8 @@ void registerModel3D(lua_State* L) {
   lua_pushvalue(L, -1);                              // [mt, methods, methods]
   lua_pushcclosure(L, l_model3d_index, 1);           // [mt, methods, index_fn]  (methods = upvalue)
   lua_setfield(L, -3, "__index");                    // mt.__index = index_fn -> [mt, methods]
+  lua_pushcfunction(L, l_model3d_newindex);
+  lua_setfield(L, -3, "__newindex");
 
   // instances metatable: same methods + isVisible property
   luaL_newmetatable(L, LUA_MODEL3D_INST_MT);         // [mt, methods, imt]
@@ -8120,6 +8138,1215 @@ int l_Render3DSetFilter(lua_State* L) {
   return 1;
 }
 
+// ===== PHYSICS ===================================================================
+#ifndef PHYS_PROFILE
+#define PHYS_PROFILE 0   // 1 = prints broadphase/narrowphase/solver cost once per second on Serial
+#endif
+#define PHYS_ALLOC(n) heap_caps_calloc(1, (n), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
+#define PHYS_FREE(p)  heap_caps_free(p)
+#define PHYS_NOW()    esp_timer_get_time()
+#define PHYS_YIELD()  vTaskDelay(1)      // mesh grid build: lets the idle task / watchdog breathe
+// PHYS_CORE_BEGIN ============================================================
+// Rigid-body physics: no Lua, no hardware. Needs Vec3 {x,y,z} and PHYS_ALLOC/PHYS_FREE/PHYS_NOW/PHYS_YIELD.
+// Shapes: round (sphere = capsule with no segment), box, plane, static triangle mesh (uniform grid).
+// shortcut: no CCD (fast thin-wall tunnelling), O(n^2) body broadphase (fine for <=64 bodies), no islands.
+#define PHYS_FIXED_DT 0.016666667f
+#define PHYS_MAX_STEPS 3
+#define PHYS_MAX_CONTACTS 256
+#define PHYS_MAX_PAIRS 128
+#define PHYS_EVENTS 64
+#ifndef PHYS_MAX_MESH_TRIS
+#define PHYS_MAX_MESH_TRIS 6000
+#endif
+#define PHYS_SLEEP_TIME 0.5f
+#define PHYS_SLEEP_V2 0.02f
+// ---- camera-distance savings (defaults; all can be changed at runtime from Lua, see Physics_SetMeshCull / Physics_SetAutoFreeze) ----
+// Mesh colliders: triangles farther than PHYS_MESH_CULL_RADIUS (world units, ~metres) from the camera are skipped by the narrowphase.
+// Rigid bodies: farther than PHYS_AUTOFREEZE_RADIUS from the camera they are frozen (no integration, no gravity, immovable); they thaw
+// again once closer than PHYS_AUTOFREEZE_RADIUS * PHYS_AUTOFREEZE_HYST (hysteresis: no flicker on the border).
+// The cull radius is larger than the freeze radius on purpose: a body that is still simulated never loses the terrain under it.
+#ifndef PHYS_MESH_CULL_RADIUS
+#define PHYS_MESH_CULL_RADIUS 60.0f
+#endif
+#ifndef PHYS_AUTOFREEZE_RADIUS
+#define PHYS_AUTOFREEZE_RADIUS 50.0f
+#endif
+#ifndef PHYS_AUTOFREEZE_HYST
+#define PHYS_AUTOFREEZE_HYST 0.9f
+#endif
+
+namespace phys {
+typedef Vec3 V;
+static inline V operator+(V a, V b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
+static inline V operator-(V a, V b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
+static inline V operator-(V a) { return {-a.x, -a.y, -a.z}; }
+static inline V operator*(V a, float s) { return {a.x * s, a.y * s, a.z * s}; }
+static inline float dot(V a, V b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+static inline V cross(V a, V b) { return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x}; }
+static inline float len(V a) { return sqrtf(dot(a, a)); }
+static inline V norm(V a) { float l = len(a); return l > 1e-12f ? a * (1.0f / l) : V{0, 1, 0}; }
+static inline float clampf(float x, float a, float b) { return x < a ? a : (x > b ? b : x); }
+static inline float& at(V& v, int i) { return (&v.x)[i]; }
+static inline float at(const V& v, int i) { return (&v.x)[i]; }
+
+struct Q { float x, y, z, w; };
+static inline Q qmul(Q a, Q b) {
+  return {a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y, a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+          a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w, a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z};
+}
+static inline Q qconj(Q a) { return {-a.x, -a.y, -a.z, a.w}; }
+static inline Q qnorm(Q a) {
+  float l = sqrtf(a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w);
+  if (l < 1e-12f) return {0, 0, 0, 1};
+  l = 1.0f / l; return {a.x * l, a.y * l, a.z * l, a.w * l};
+}
+static inline V qrot(Q q, V v) { V u{q.x, q.y, q.z}; V t = cross(u, v) * 2.0f; return v + t * q.w + cross(u, t); }
+// same convention as Model::getModelMatrix: R = Rz * Ry * Rx
+static Q qFromEuler(V e) {
+  Q x{sinf(e.x * .5f), 0, 0, cosf(e.x * .5f)}, y{0, sinf(e.y * .5f), 0, cosf(e.y * .5f)}, z{0, 0, sinf(e.z * .5f), cosf(e.z * .5f)};
+  return qmul(z, qmul(y, x));
+}
+static V qToEuler(Q q) {
+  const float r20 = 2 * (q.x * q.z - q.w * q.y), r21 = 2 * (q.y * q.z + q.w * q.x), r22 = 1 - 2 * (q.x * q.x + q.y * q.y);
+  const float r10 = 2 * (q.x * q.y + q.w * q.z), r00 = 1 - 2 * (q.y * q.y + q.z * q.z);
+  V e; e.y = asinf(clampf(-r20, -1, 1));
+  if (fabsf(r20) < 0.99999f) { e.x = atan2f(r21, r22); e.z = atan2f(r10, r00); }
+  else { e.x = atan2f(-2 * (q.y * q.z - q.w * q.x), 1 - 2 * (q.x * q.x + q.z * q.z)); e.z = 0; }  // gimbal lock
+  return e;
+}
+
+enum { ROUND = 0, BOX = 1, PLANE = 2, MESH = 3 };
+
+struct Mesh {
+  float* tri = nullptr; int n = 0;              // 9 floats per triangle, WORLD space
+  uint32_t *cs = nullptr, *ct = nullptr;        // grid: cell -> triangle ids (CSR)
+  uint32_t* mark = nullptr; uint32_t stamp = 0;
+  int g[3] = {1, 1, 1}; V mn{0, 0, 0}, mx{0, 0, 0}; float cell = 1; bool single = false;
+};
+
+struct Body {
+  bool used = false, isStatic = false, kin = false, asleep = false;
+  bool frozen = false;                           // auto-frozen by camera distance: behaves like a static body until the camera comes back
+  bool noFreeze = false;                         // opt-out of auto-freeze AND of mesh triangle culling (e.g. the player)
+  uint8_t type = ROUND; uint32_t gen = 0, layer = 1;
+  V p{0, 0, 0}, v{0, 0, 0}, w{0, 0, 0}, pPrev{0, 0, 0}, force{0, 0, 0}; Q q{0, 0, 0, 1}, qPrev{0, 0, 0, 1};
+  float invMass = 0; V invI{0, 0, 0};
+  V off{0, 0, 0};                                // collider offset (local)
+  float r = 0.5f, hs = 0;                        // round: radius, half segment length (along local Y)
+  V half{0.5f, 0.5f, 0.5f};                      // box half extents
+  V pn{0, 1, 0}; float pd = 0;                   // plane N.x = d
+  Mesh* mesh = nullptr;
+  float e = 0.3f, mu = 0.5f, sleepT = 0;
+  bool lockP[3] = {false, false, false}, lockR[3] = {false, false, false}, lockRLocal = false;
+};
+
+struct Contact { int a, b; V n, p; float d, jn, jt0, jt1, kn, kt0, kt1, bias; V t0, t1; };
+struct Pair { int a, b; float imp; V p; };
+struct Ev { uint8_t kind; int a, b; V p; float imp; };   // kind: 0 begin, 1 end
+struct Hit { int body, tri; V p, n; float t; };
+
+struct World {
+  Body* B; int nB;
+  Contact C[PHYS_MAX_CONTACTS], P[PHYS_MAX_CONTACTS]; int nC, nP;
+  Pair cur[PHYS_MAX_PAIRS], last[PHYS_MAX_PAIRS]; int nCur, nLast;
+  Ev ev[PHYS_EVENTS]; int evHead, evN;
+  V g; float acc; int iters, subs, cpp; int64_t budgetUs;
+  // camera-distance savings (cam is refreshed by Physics_Step; hasCam=false => both features are inactive)
+  V cam; bool hasCam;
+  bool cullOn; float cullR;                      // mesh triangle culling
+  bool freezeOn; float freezeR, freezeHyst; int nFrozen;   // body auto-freeze
+  float (*Iw)[9];
+  uint64_t usBroad, usNarrow, usSolve;
+};
+static World* W = nullptr;
+
+// ---------------------------------------------------------------- shapes
+struct Rd { V a, b; float r; };
+struct Bx { V c, ax[3], h; };
+static inline V wc(const Body& b) { return b.p + qrot(b.q, b.off); }
+static Rd roundOf(const Body& b) { V c = wc(b), ax = qrot(b.q, V{0, 1, 0}) * b.hs; return {c - ax, c + ax, b.r}; }
+static Bx boxOf(const Body& b) {
+  Bx x; x.c = wc(b); x.h = b.half;
+  x.ax[0] = qrot(b.q, V{1, 0, 0}); x.ax[1] = qrot(b.q, V{0, 1, 0}); x.ax[2] = qrot(b.q, V{0, 0, 1}); return x;
+}
+static V boxLocal(const Bx& x, V p) { V d = p - x.c; return {dot(d, x.ax[0]), dot(d, x.ax[1]), dot(d, x.ax[2])}; }
+static V boxWorld(const Bx& x, V l) { return x.c + x.ax[0] * l.x + x.ax[1] * l.y + x.ax[2] * l.z; }
+static V boxClamp(const Bx& x, V l) { return {clampf(l.x, -x.h.x, x.h.x), clampf(l.y, -x.h.y, x.h.y), clampf(l.z, -x.h.z, x.h.z)}; }
+static void boxVerts(const Bx& x, V* o) {
+  for (int i = 0; i < 8; ++i) o[i] = boxWorld(x, V{(i & 1) ? x.h.x : -x.h.x, (i & 2) ? x.h.y : -x.h.y, (i & 4) ? x.h.z : -x.h.z});
+}
+
+static void bodyAABB(const Body& b, V& mn, V& mx) {
+  if (b.type == ROUND) {
+    Rd s = roundOf(b);
+    mn = {fminf(s.a.x, s.b.x) - s.r, fminf(s.a.y, s.b.y) - s.r, fminf(s.a.z, s.b.z) - s.r};
+    mx = {fmaxf(s.a.x, s.b.x) + s.r, fmaxf(s.a.y, s.b.y) + s.r, fmaxf(s.a.z, s.b.z) + s.r};
+  } else if (b.type == BOX) {
+    Bx x = boxOf(b); V e{0, 0, 0};
+    for (int i = 0; i < 3; ++i) for (int k = 0; k < 3; ++k) at(e, k) += fabsf(at(x.ax[i], k)) * at(x.h, i);
+    mn = x.c - e; mx = x.c + e;
+  } else if (b.type == MESH) { mn = b.mesh->mn; mx = b.mesh->mx; }
+  else { mn = {-1e9f, -1e9f, -1e9f}; mx = {1e9f, 1e9f, 1e9f}; }
+}
+
+// inertia from the shape alone (the offset does not move the centre of mass: the body point is the CoM)
+static void setMass(Body& b, float mass) {
+  if (b.isStatic || mass <= 0) { b.invMass = 0; b.invI = {0, 0, 0}; return; }
+  b.invMass = 1.0f / mass;
+  if (b.type == BOX) {
+    V h = b.half;
+    b.invI = {3.0f / (mass * (h.y * h.y + h.z * h.z)), 3.0f / (mass * (h.x * h.x + h.z * h.z)), 3.0f / (mass * (h.x * h.x + h.y * h.y))};
+  } else {  // sphere / capsule ~ solid cylinder of the same total height
+    float r = b.r, H = 2 * (b.hs + r), ixz = mass * (3 * r * r + H * H) / 12.0f, iy = 0.5f * mass * r * r;
+    if (b.hs == 0) ixz = iy = 0.4f * mass * r * r;
+    b.invI = {1.0f / ixz, 1.0f / iy, 1.0f / ixz};
+  }
+}
+
+static void freeMesh(Mesh* m) {
+  if (!m) return;
+  PHYS_FREE(m->tri); PHYS_FREE(m->cs); PHYS_FREE(m->ct); PHYS_FREE(m->mark); PHYS_FREE(m);
+}
+
+// Builds the grid over `n` world-space triangles (9 floats each, already owned by m). Yields every 512 triangles.
+static bool meshBuildGrid(Mesh* m) {
+  const int n = m->n; V mn{1e30f, 1e30f, 1e30f}, mx{-1e30f, -1e30f, -1e30f};
+  for (int i = 0; i < n * 3; ++i) {
+    for (int k = 0; k < 3; ++k) { float c = m->tri[i * 3 + k]; if (c < at(mn, k)) at(mn, k) = c; if (c > at(mx, k)) at(mx, k) = c; }
+  }
+  m->mn = mn; m->mx = mx;
+  V ex = mx - mn; float me = fmaxf(ex.x, fmaxf(ex.y, ex.z)); if (me < 1e-3f) me = 1e-3f;
+  float cell = me / 16.0f; long cells;
+  for (;;) {
+    cells = 1; for (int k = 0; k < 3; ++k) { m->g[k] = (int)(at(ex, k) / cell) + 1; cells *= m->g[k]; }
+    if (cells <= 4L * n + 64) break;
+    cell *= 1.5f;
+  }
+  m->cell = cell;
+  m->cs = (uint32_t*)PHYS_ALLOC((size_t)(cells + 1) * 4); m->mark = (uint32_t*)PHYS_ALLOC((size_t)n * 4);
+  if (!m->cs || !m->mark) return false;
+  memset(m->cs, 0, (size_t)(cells + 1) * 4); memset(m->mark, 0, (size_t)n * 4);
+  auto range = [&](int t, int* lo, int* hi) {
+    for (int k = 0; k < 3; ++k) {
+      float a = fminf(m->tri[t * 9 + k], fminf(m->tri[t * 9 + 3 + k], m->tri[t * 9 + 6 + k]));
+      float b = fmaxf(m->tri[t * 9 + k], fmaxf(m->tri[t * 9 + 3 + k], m->tri[t * 9 + 6 + k]));
+      lo[k] = (int)((a - at(mn, k)) / cell); hi[k] = (int)((b - at(mn, k)) / cell);
+      if (hi[k] >= m->g[k]) hi[k] = m->g[k] - 1;
+    }
+  };
+  for (int pass = 0; pass < 2; ++pass) {
+    if (pass == 1) {
+      uint32_t s = 0; for (long c = 0; c <= cells; ++c) { uint32_t k = m->cs[c]; m->cs[c] = s; s += k; }
+      m->ct = (uint32_t*)PHYS_ALLOC((size_t)s * 4 + 4); if (!m->ct) return false;
+    }
+    uint32_t* fill = nullptr;
+    if (pass == 1) { fill = (uint32_t*)PHYS_ALLOC((size_t)cells * 4); if (!fill) return false; memcpy(fill, m->cs, (size_t)cells * 4); }
+    for (int t = 0; t < n; ++t) {
+      int lo[3], hi[3]; range(t, lo, hi);
+      for (int z = lo[2]; z <= hi[2]; ++z) for (int y = lo[1]; y <= hi[1]; ++y) for (int x = lo[0]; x <= hi[0]; ++x) {
+        long c = ((long)z * m->g[1] + y) * m->g[0] + x;
+        if (pass == 0) m->cs[c]++; else m->ct[fill[c]++] = (uint32_t)t;
+      }
+      if ((t & 511) == 511) PHYS_YIELD();
+    }
+    if (pass == 1) PHYS_FREE(fill);
+  }
+  return true;
+}
+
+// calls f(triId) once per triangle whose cells overlap [lo,hi]; f returns false to stop
+template <class F> static void meshQuery(Mesh* m, V lo, V hi, F f) {
+  int a[3], b[3];
+  for (int k = 0; k < 3; ++k) {
+    a[k] = (int)floorf((at(lo, k) - at(m->mn, k)) / m->cell); b[k] = (int)floorf((at(hi, k) - at(m->mn, k)) / m->cell);
+    if (a[k] < 0) a[k] = 0; if (b[k] >= m->g[k]) b[k] = m->g[k] - 1; if (a[k] > b[k]) return;
+  }
+  ++m->stamp;
+  for (int z = a[2]; z <= b[2]; ++z) for (int y = a[1]; y <= b[1]; ++y) for (int x = a[0]; x <= b[0]; ++x) {
+    long c = ((long)z * m->g[1] + y) * m->g[0] + x;
+    for (uint32_t i = m->cs[c]; i < m->cs[c + 1]; ++i) {
+      uint32_t t = m->ct[i]; if (m->mark[t] == m->stamp) continue; m->mark[t] = m->stamp;
+      if (!f((int)t)) return;
+    }
+  }
+}
+
+// ---------------------------------------------------------------- narrowphase
+static V closestTri(V p, V a, V b, V c) {
+  V ab = b - a, ac = c - a, ap = p - a; float d1 = dot(ab, ap), d2 = dot(ac, ap);
+  if (d1 <= 0 && d2 <= 0) return a;
+  V bp = p - b; float d3 = dot(ab, bp), d4 = dot(ac, bp);
+  if (d3 >= 0 && d4 <= d3) return b;
+  float vc = d1 * d4 - d3 * d2;
+  if (vc <= 0 && d1 >= 0 && d3 <= 0) return a + ab * (d1 / (d1 - d3));
+  V cp = p - c; float d5 = dot(ab, cp), d6 = dot(ac, cp);
+  if (d6 >= 0 && d5 <= d6) return c;
+  float vb = d5 * d2 - d1 * d6;
+  if (vb <= 0 && d2 >= 0 && d6 <= 0) return a + ac * (d2 / (d2 - d6));
+  float va = d3 * d6 - d5 * d4;
+  if (va <= 0 && (d4 - d3) >= 0 && (d5 - d6) >= 0) return b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)));
+  float den = 1.0f / (va + vb + vc); return a + ab * (vb * den) + ac * (vc * den);
+}
+static void closestSegSeg(V p1, V q1, V p2, V q2, V& c1, V& c2) {
+  V d1 = q1 - p1, d2 = q2 - p2, r = p1 - p2; float a = dot(d1, d1), e = dot(d2, d2), f = dot(d2, r), s, t;
+  if (a <= 1e-8f && e <= 1e-8f) { c1 = p1; c2 = p2; return; }
+  if (a <= 1e-8f) { s = 0; t = clampf(f / e, 0, 1); }
+  else {
+    float c = dot(d1, r);
+    if (e <= 1e-8f) { t = 0; s = clampf(-c / a, 0, 1); }
+    else {
+      float b = dot(d1, d2), den = a * e - b * b;
+      s = den > 1e-8f ? clampf((b * f - c * e) / den, 0, 1) : 0; t = (b * s + f) / e;
+      if (t < 0) { t = 0; s = clampf(-c / a, 0, 1); } else if (t > 1) { t = 1; s = clampf((b - c) / a, 0, 1); }
+    }
+  }
+  c1 = p1 + d1 * s; c2 = p2 + d2 * t;
+}
+
+static void addC(int a, int b, V n, V p, float d, int start) {
+  if (d <= 0) return;
+  for (int i = start; i < W->nC; ++i) {   // merge near-duplicates (shared triangle edges, box corners)
+    Contact& c = W->C[i]; V dp = c.p - p;
+    if (dot(c.n, n) > 0.9f && dot(dp, dp) < 0.0225f) { if (d > c.d) { c.n = n; c.p = p; c.d = d; } return; }
+  }
+  if (W->nC >= PHYS_MAX_CONTACTS) return;
+  Contact& c = W->C[W->nC++]; memset(&c, 0, sizeof(c)); c.a = a; c.b = b; c.n = n; c.p = p; c.d = d;
+}
+static void trimC(int start) {   // keep only the deepest `cpp` contacts of the pair
+  while (W->nC - start > W->cpp) {
+    int w = start; for (int i = start + 1; i < W->nC; ++i) if (W->C[i].d < W->C[w].d) w = i;
+    W->C[w] = W->C[--W->nC];
+  }
+}
+
+static void roundRound(int ia, int ib) {
+  Rd A = roundOf(W->B[ia]), B = roundOf(W->B[ib]); V c1, c2; closestSegSeg(A.a, A.b, B.a, B.b, c1, c2);
+  V d = c2 - c1; float dist = len(d), rr = A.r + B.r; if (dist >= rr) return;
+  V n = dist > 1e-6f ? d * (1.0f / dist) : V{0, 1, 0};
+  addC(ia, ib, n, (c1 + n * A.r + c2 - n * B.r) * 0.5f, rr - dist, W->nC);
+}
+
+static void roundBox(int ia, int ib) {
+  Rd s = roundOf(W->B[ia]); Bx x = boxOf(W->B[ib]); V la = boxLocal(x, s.a), lb = boxLocal(x, s.b);
+  auto d2f = [&](V l) { V c = boxClamp(x, l) - l; return dot(c, c); };
+  float lo = 0, hi = 1;
+  if (dot(lb - la, lb - la) > 1e-8f) for (int i = 0; i < 14; ++i) {   // distance to a convex set is convex along the segment
+    float m1 = lo + (hi - lo) / 3, m2 = hi - (hi - lo) / 3;
+    if (d2f(la + (lb - la) * m1) < d2f(la + (lb - la) * m2)) hi = m2; else lo = m1;
+  }
+  V l = la + (lb - la) * ((lo + hi) * 0.5f), cl = boxClamp(x, l), dv = l - cl; float d2 = dot(dv, dv);
+  if (d2 >= s.r * s.r) return;
+  V nl, pw; float depth;
+  if (d2 > 1e-10f) { float dd = sqrtf(d2); nl = dv * (1.0f / dd); depth = s.r - dd; pw = boxWorld(x, cl); }
+  else {   // centre inside the box: leave through the nearest face
+    float m = 1e9f; int k = 0; float sg = 1;
+    for (int i = 0; i < 3; ++i) { float pen = at(x.h, i) - fabsf(at(l, i)); if (pen < m) { m = pen; k = i; sg = at(l, i) < 0 ? -1.0f : 1.0f; } }
+    nl = {0, 0, 0}; at(nl, k) = sg; depth = s.r + m; pw = boxWorld(x, l);
+  }
+  V nw = x.ax[0] * nl.x + x.ax[1] * nl.y + x.ax[2] * nl.z;   // box -> round
+  addC(ia, ib, -nw, pw, depth, W->nC);
+}
+
+static void roundPlane(int ia, int ib) {
+  Rd s = roundOf(W->B[ia]); const Body& P = W->B[ib]; int st = W->nC; V pts[2] = {s.a, s.b};
+  for (int i = 0; i < (W->B[ia].hs > 0 ? 2 : 1); ++i) {
+    float sd = dot(P.pn, pts[i]) - P.pd;
+    if (sd < s.r) addC(ia, ib, -P.pn, pts[i] - P.pn * sd, s.r - sd, st);
+  }
+}
+static void boxPlane(int ia, int ib) {
+  Bx x = boxOf(W->B[ia]); const Body& P = W->B[ib]; V vt[8]; boxVerts(x, vt); int st = W->nC;
+  for (int i = 0; i < 8; ++i) { float sd = dot(P.pn, vt[i]) - P.pd; if (sd < 0) addC(ia, ib, -P.pn, vt[i] - P.pn * sd, -sd, st); }
+  trimC(st);
+}
+
+static bool insideBox(const Bx& x, V p, float m) {
+  V l = boxLocal(x, p); return fabsf(l.x) <= x.h.x + m && fabsf(l.y) <= x.h.y + m && fabsf(l.z) <= x.h.z + m;
+}
+static float radOn(const Bx& x, V n) { return x.h.x * fabsf(dot(n, x.ax[0])) + x.h.y * fabsf(dot(n, x.ax[1])) + x.h.z * fabsf(dot(n, x.ax[2])); }
+
+static void boxBox(int ia, int ib) {
+  Bx A = boxOf(W->B[ia]), B = boxOf(W->B[ib]); V d = B.c - A.c, best{0, 1, 0}; float bestOv = 0, bestScore = 1e9f;
+  for (int k = 0; k < 15; ++k) {
+    V n;
+    if (k < 3) n = A.ax[k]; else if (k < 6) n = B.ax[k - 3];
+    else { n = cross(A.ax[(k - 6) / 3], B.ax[(k - 6) % 3]); if (dot(n, n) < 1e-6f) continue; n = norm(n); }
+    float ov = radOn(A, n) + radOn(B, n) - fabsf(dot(d, n));
+    if (ov <= 0) return;
+    float score = k < 6 ? ov : ov * 1.1f + 0.005f;     // prefer face axes: edge axes jitter
+    if (score < bestScore) { bestScore = score; bestOv = ov; best = dot(d, n) < 0 ? -n : n; }
+  }
+  V n = best; int st = W->nC; V vt[8];
+  float minB = dot(B.c, n) - radOn(B, n), maxA = dot(A.c, n) + radOn(A, n);
+  boxVerts(A, vt); for (int i = 0; i < 8; ++i) if (insideBox(B, vt[i], 0.02f)) addC(ia, ib, n, vt[i], dot(vt[i], n) - minB, st);
+  boxVerts(B, vt); for (int i = 0; i < 8; ++i) if (insideBox(A, vt[i], 0.02f)) addC(ia, ib, n, vt[i], maxA - dot(vt[i], n), st);
+  if (W->nC == st) {   // edge-edge: no corner inside the other box
+    V sa = A.c, sb = B.c;
+    for (int i = 0; i < 3; ++i) { sa = sa + A.ax[i] * (dot(n, A.ax[i]) >= 0 ? at(A.h, i) : -at(A.h, i)); sb = sb - B.ax[i] * (dot(n, B.ax[i]) >= 0 ? at(B.h, i) : -at(B.h, i)); }
+    addC(ia, ib, n, (sa + sb) * 0.5f, bestOv, st);
+  }
+  trimC(st);
+}
+
+static void roundTri(int ia, int ib, const float* t, const Mesh* m, const Rd& s, int st) {
+  V a{t[0], t[1], t[2]}, b{t[3], t[4], t[5]}, c{t[6], t[7], t[8]}, N = cross(b - a, c - a); float nl = len(N);
+  if (nl < 1e-9f) return;
+  N = N * (1.0f / nl);   // front face = counter-clockwise, as the rasteriser's default culling
+  float lo = 0, hi = 1; V sd = s.b - s.a;
+  auto d2f = [&](float u) { V p = s.a + sd * u, d = p - closestTri(p, a, b, c); return dot(d, d); };
+  if (dot(sd, sd) > 1e-8f) for (int i = 0; i < 12; ++i) {
+    float m1 = lo + (hi - lo) / 3, m2 = hi - (hi - lo) / 3; if (d2f(m1) < d2f(m2)) hi = m2; else lo = m1;
+  }
+  V P = s.a + sd * ((lo + hi) * 0.5f), cq = closestTri(P, a, b, c), dv = P - cq; float d2 = dot(dv, dv), side = dot(P - a, N);
+  if (d2 >= s.r * s.r || (m->single && side < 0)) return;
+  V nrm; float depth;
+  if (d2 > 1e-10f) { float dd = sqrtf(d2); nrm = dv * (1.0f / dd); depth = s.r - dd; }
+  else { nrm = side >= 0 ? N : -N; depth = s.r; }
+  addC(ia, ib, -nrm, cq, depth, st);
+}
+
+static void boxTri(int ia, int ib, const float* t, const Mesh* m, const Bx& X, const V* vt, int st) {
+  V a{t[0], t[1], t[2]}, b{t[3], t[4], t[5]}, c{t[6], t[7], t[8]}, N = cross(b - a, c - a); float nl = len(N);
+  if (nl < 1e-9f) return;
+  N = N * (1.0f / nl);
+  if (m->single && dot(X.c - a, N) < 0) return;
+  V e[3] = {b - a, c - b, a - c}, bn{0, 1, 0}; float bestOv = 0, bestScore = 1e9f; int bestK = 0;
+  for (int k = 0; k < 13; ++k) {
+    V n;
+    if (k == 0) n = N; else if (k < 4) n = X.ax[k - 1];
+    else { n = cross(X.ax[(k - 4) / 3], e[(k - 4) % 3]); if (dot(n, n) < 1e-10f) continue; n = norm(n); }
+    float cb = dot(X.c, n), rb = radOn(X, n), t0 = dot(a, n), t1 = dot(b, n), t2 = dot(c, n);
+    float tmin = fminf(t0, fminf(t1, t2)), tmax = fmaxf(t0, fmaxf(t1, t2));
+    float o1 = cb + rb - tmin, o2 = tmax - (cb - rb);   // o1: tri lies on +n side, o2: on -n side
+    if (o1 <= 0 || o2 <= 0) return;
+    float ov = fminf(o1, o2), score = k < 4 ? ov : ov * 1.1f + 0.005f;
+    if (score < bestScore) { bestScore = score; bestOv = ov; bestK = k; bn = o1 < o2 ? n : -n; }
+  }
+  // bn points box -> triangle; contacts = box corners that reach deepest along bn
+  float sup = -1e30f; for (int i = 0; i < 8; ++i) sup = fmaxf(sup, dot(vt[i], bn));
+  float tmin = fminf(dot(a, bn), fminf(dot(b, bn), dot(c, bn)));
+  for (int i = 0; i < 8; ++i) {
+    if (dot(vt[i], bn) < sup - 0.02f) continue;
+    if (bestK == 0) {   // face contact: only corners that really sit over this triangle (no ghost hits past its edge)
+      V q = vt[i] - N * dot(vt[i] - a, N); V c1 = closestTri(q, a, b, c) - q;
+      if (dot(c1, c1) > 1e-6f) continue;
+    }
+    addC(ia, ib, bn, vt[i], dot(vt[i], bn) - tmin, st);
+  }
+  (void)bestOv;
+}
+
+static void bodyVsMesh(int ia, int ib) {
+  Body& A = W->B[ia]; Mesh* m = W->B[ib].mesh; V lo, hi; bodyAABB(A, lo, hi); int st = W->nC;
+  // Camera-distance culling: triangles whose AABB is farther than R from the camera are ignored. The grid query box is clipped to the
+  // camera's cube first (so far cells are never even visited); the per-triangle test is sphere-vs-AABB, which keeps huge triangles
+  // (a floor under the camera) alive even when their centroid is far away.
+  // Bodies that opt out of auto-freeze (noFreeze) and kinematic bodies are never culled: they may legitimately be far from the camera.
+  // With auto-freeze on, R is raised to freezeR + the body's own extent: any body still being simulated keeps every triangle it touches.
+  float R2 = 0; const bool cull = W->hasCam && W->cullOn && !A.noFreeze && !A.kin;
+  if (cull) {
+    float R = W->cullR; if (W->freezeOn) R = fmaxf(R, W->freezeR + 0.5f * len(hi - lo));
+    R2 = R * R;
+    for (int k = 0; k < 3; ++k) {
+      const float c = at(W->cam, k);
+      if (at(lo, k) < c - R) at(lo, k) = c - R;
+      if (at(hi, k) > c + R) at(hi, k) = c + R;
+      if (at(lo, k) > at(hi, k)) return;   // body box completely outside the camera's range: nothing to test
+    }
+  }
+  auto farTri = [&](const float* t) {
+    float d2 = 0;
+    for (int k = 0; k < 3; ++k) {
+      const float mn = fminf(t[k], fminf(t[3 + k], t[6 + k])), mx = fmaxf(t[k], fmaxf(t[3 + k], t[6 + k])), c = at(W->cam, k);
+      const float d = c < mn ? mn - c : (c > mx ? c - mx : 0.0f); d2 += d * d;
+    }
+    return d2 > R2;
+  };
+  if (A.type == ROUND) {
+    Rd s = roundOf(A);
+    meshQuery(m, lo, hi, [&](int t) { const float* f = m->tri + t * 9; if (cull && farTri(f)) return true; roundTri(ia, ib, f, m, s, st); return true; });
+  } else {
+    Bx X = boxOf(A); V vt[8]; boxVerts(X, vt);
+    meshQuery(m, lo, hi, [&](int t) { const float* f = m->tri + t * 9; if (cull && farTri(f)) return true; boxTri(ia, ib, f, m, X, vt, st); return true; });
+  }
+  trimC(st);
+}
+
+static void wakeBody(Body& b) { b.asleep = false; b.sleepT = 0; }
+static inline float speed2(const Body& b) { return dot(b.v, b.v) + dot(b.w, b.w) * 0.25f; }
+
+static void collide(int ia, int ib) {
+  Body *A = &W->B[ia], *B = &W->B[ib];
+  if (A->type > B->type) { int t = ia; ia = ib; ib = t; A = &W->B[ia]; B = &W->B[ib]; }
+  const bool pa = A->isStatic || A->asleep || A->frozen, pb = B->isStatic || B->asleep || B->frozen;   // frozen: immovable, never woken
+  if (pa && pb) return;
+  if (A->asleep && !B->isStatic && speed2(*B) > PHYS_SLEEP_V2) wakeBody(*A);
+  if (B->asleep && !A->isStatic && speed2(*A) > PHYS_SLEEP_V2) wakeBody(*B);
+  if (A->asleep && B->asleep) return;
+  const int st = W->nC;
+  switch (A->type * 4 + B->type) {
+    case ROUND * 4 + ROUND: roundRound(ia, ib); break;
+    case ROUND * 4 + BOX: roundBox(ia, ib); break;
+    case ROUND * 4 + PLANE: roundPlane(ia, ib); break;
+    case ROUND * 4 + MESH: case BOX * 4 + MESH: bodyVsMesh(ia, ib); break;
+    case BOX * 4 + BOX: boxBox(ia, ib); break;
+    case BOX * 4 + PLANE: boxPlane(ia, ib); break;
+    default: break;   // plane/mesh vs plane/mesh: both static
+  }
+  trimC(st);
+}
+
+// ---------------------------------------------------------------- solver
+static void invInertiaWorld(const Body& b, float* o) {
+  if (b.frozen) { for (int i = 0; i < 9; ++i) o[i] = 0.0f; return; }
+  V iv = b.invI; V ax[3] = {qrot(b.q, V{1, 0, 0}), qrot(b.q, V{0, 1, 0}), qrot(b.q, V{0, 0, 1})};
+  if (b.lockRLocal) for (int k = 0; k < 3; ++k) if (b.lockR[k]) at(iv, k) = 0;
+  for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) {
+    float s = 0; for (int k = 0; k < 3; ++k) s += at(ax[k], r) * at(iv, k) * at(ax[k], c);
+    o[r * 3 + c] = (!b.lockRLocal && (b.lockR[r] || b.lockR[c])) ? 0.0f : s;
+  }
+}
+static inline V mulI(const float* m, V v) { return {m[0] * v.x + m[1] * v.y + m[2] * v.z, m[3] * v.x + m[4] * v.y + m[5] * v.z, m[6] * v.x + m[7] * v.y + m[8] * v.z}; }
+static inline V invMassV(const Body& b) { float m = b.frozen ? 0.0f : b.invMass; return {b.lockP[0] ? 0 : m, b.lockP[1] ? 0 : m, b.lockP[2] ? 0 : m}; }
+static inline V mulc(V a, V b) { return {a.x * b.x, a.y * b.y, a.z * b.z}; }
+
+static void applyImp(int i, V J, V r, float sgn) {   // sgn +1 on b, -1 on a
+  Body& b = W->B[i]; if (b.invMass == 0 || b.frozen) return;
+  b.v = b.v + mulc(invMassV(b), J) * sgn; b.w = b.w + mulI(W->Iw[i], cross(r, J)) * sgn;
+}
+static inline V velAt(const Body& b, V r) { return b.v + cross(b.w, r); }
+
+static void prepareContact(Contact& c, float h) {
+  Body &A = W->B[c.a], &B = W->B[c.b]; V rA = c.p - A.p, rB = c.p - B.p, n = c.n;
+  V t0 = fabsf(n.x) > 0.7f ? cross(n, V{0, 1, 0}) : cross(n, V{1, 0, 0}); c.t0 = norm(t0); c.t1 = cross(n, c.t0);
+  V ia = invMassV(A), ib = invMassV(B);
+  auto eff = [&](V d) {
+    V ra = cross(rA, d), rb = cross(rB, d);
+    return dot(d, mulc(d, ia)) + dot(d, mulc(d, ib)) + dot(cross(mulI(W->Iw[c.a], ra), rA), d) + dot(cross(mulI(W->Iw[c.b], rb), rB), d);
+  };
+  float kn = eff(n), k0 = eff(c.t0), k1 = eff(c.t1);
+  c.kn = kn > 1e-9f ? 1.0f / kn : 0; c.kt0 = k0 > 1e-9f ? 1.0f / k0 : 0; c.kt1 = k1 > 1e-9f ? 1.0f / k1 : 0;
+  float vn = dot(velAt(B, rB) - velAt(A, rA), n), e = fmaxf(A.e, B.e);
+  float bias = fminf(0.2f / h * fmaxf(c.d - 0.005f, 0), 3.0f);
+  c.bias = (vn < -1.0f) ? fmaxf(bias, -e * vn) : bias;
+  V J = n * c.jn + c.t0 * c.jt0 + c.t1 * c.jt1;   // warm start
+  applyImp(c.a, J, rA, -1); applyImp(c.b, J, rB, +1);
+}
+static void solveContact(Contact& c) {
+  Body &A = W->B[c.a], &B = W->B[c.b]; V rA = c.p - A.p, rB = c.p - B.p;
+  if (c.kn == 0) return;
+  float vn = dot(velAt(B, rB) - velAt(A, rA), c.n), l = c.kn * (c.bias - vn), old = c.jn;
+  c.jn = fmaxf(old + l, 0); l = c.jn - old; V J = c.n * l; applyImp(c.a, J, rA, -1); applyImp(c.b, J, rB, +1);
+  float lim = sqrtf(A.mu * B.mu) * c.jn;
+  V dv = velAt(B, rB) - velAt(A, rA);
+  float o0 = c.jt0, o1 = c.jt1;
+  c.jt0 = clampf(o0 - c.kt0 * dot(dv, c.t0), -lim, lim);
+  V J0 = c.t0 * (c.jt0 - o0); applyImp(c.a, J0, rA, -1); applyImp(c.b, J0, rB, +1);
+  dv = velAt(B, rB) - velAt(A, rA);
+  c.jt1 = clampf(o1 - c.kt1 * dot(dv, c.t1), -lim, lim);
+  V J1 = c.t1 * (c.jt1 - o1); applyImp(c.a, J1, rA, -1); applyImp(c.b, J1, rB, +1);
+}
+
+static void pushEvent(uint8_t kind, const Pair& p) {
+  if (W->evN >= PHYS_EVENTS) return;
+  Ev& e = W->ev[(W->evHead + W->evN++) % PHYS_EVENTS]; e = {kind, p.a, p.b, p.p, p.imp};
+}
+static void updateEvents() {
+  W->nCur = 0;
+  for (int i = 0; i < W->nC; ++i) {
+    Contact& c = W->C[i]; int k = 0;
+    while (k < W->nCur && !(W->cur[k].a == c.a && W->cur[k].b == c.b)) ++k;
+    if (k == W->nCur) { if (k >= PHYS_MAX_PAIRS) continue; W->cur[k] = {c.a, c.b, 0, c.p}; W->nCur++; }
+    W->cur[k].imp += c.jn; W->cur[k].p = c.p;
+  }
+  for (int i = 0; i < W->nCur; ++i) {
+    int k = 0; while (k < W->nLast && !(W->last[k].a == W->cur[i].a && W->last[k].b == W->cur[i].b)) ++k;
+    if (k == W->nLast) pushEvent(0, W->cur[i]);
+  }
+  for (int i = 0; i < W->nLast; ++i) {
+    int k = 0; while (k < W->nCur && !(W->cur[k].a == W->last[i].a && W->cur[k].b == W->last[i].b)) ++k;
+    if (k == W->nCur && W->B[W->last[i].a].used && W->B[W->last[i].b].used) pushEvent(1, W->last[i]);
+  }
+  memcpy(W->last, W->cur, sizeof(Pair) * W->nCur); W->nLast = W->nCur;
+}
+
+static void subStep(float h) {
+  Body* B = W->B; const int n = W->nB;
+  for (int i = 0; i < n; ++i) {
+    Body& b = B[i]; if (!b.used || b.isStatic || b.kin || b.asleep || b.frozen || b.invMass == 0) continue;
+    V a = W->g + b.force * b.invMass;
+    for (int k = 0; k < 3; ++k) if (!b.lockP[k]) at(b.v, k) += at(a, k) * h;
+    b.w = b.w * (1.0f / (1.0f + 0.5f * h));
+  }
+  int64_t t0 = PHYS_NOW();
+  memcpy(W->P, W->C, sizeof(Contact) * W->nC); W->nP = W->nC; W->nC = 0;
+  for (int i = 0; i < n; ++i) { if (B[i].used) invInertiaWorld(B[i], W->Iw[i]); }
+  for (int i = 0; i < n; ++i) {
+    if (!B[i].used) continue; V amn, amx; bodyAABB(B[i], amn, amx);
+    for (int j = i + 1; j < n; ++j) {
+      if (!B[j].used || (B[i].type >= PLANE && B[j].type >= PLANE)) continue;
+      V bmn, bmx; bodyAABB(B[j], bmn, bmx);
+      if (amn.x > bmx.x || bmn.x > amx.x || amn.y > bmx.y || bmn.y > amx.y || amn.z > bmx.z || bmn.z > amx.z) continue;
+      collide(i, j);
+    }
+  }
+  int64_t t1 = PHYS_NOW(); W->usBroad += (uint64_t)(t1 - t0);
+  for (int i = 0; i < W->nC; ++i) {   // warm start from the previous step's matching contact
+    Contact& c = W->C[i];
+    for (int k = 0; k < W->nP; ++k) {
+      Contact& o = W->P[k]; V d = o.p - c.p;
+      if (o.a == c.a && o.b == c.b && dot(d, d) < 0.01f) { c.jn = o.jn; c.jt0 = o.jt0; c.jt1 = o.jt1; break; }
+    }
+    prepareContact(c, h);
+  }
+  for (int it = 0; it < W->iters; ++it) for (int i = 0; i < W->nC; ++i) solveContact(W->C[i]);
+  W->usSolve += (uint64_t)(PHYS_NOW() - t1);
+  for (int i = 0; i < n; ++i) {
+    Body& b = B[i]; if (!b.used || b.isStatic || b.asleep || b.frozen) continue;
+    for (int k = 0; k < 3; ++k) {
+      if (b.lockP[k]) at(b.v, k) = 0;
+      if (b.lockR[k] && !b.lockRLocal) at(b.w, k) = 0;
+    }
+    if (b.lockRLocal) { Q qi = qconj(b.q); V wl = qrot(qi, b.w); for (int k = 0; k < 3; ++k) if (b.lockR[k]) at(wl, k) = 0; b.w = qrot(b.q, wl); }
+    b.p = b.p + b.v * h;
+    Q dq = qmul(Q{b.w.x, b.w.y, b.w.z, 0}, b.q);
+    b.q = qnorm(Q{b.q.x + 0.5f * h * dq.x, b.q.y + 0.5f * h * dq.y, b.q.z + 0.5f * h * dq.z, b.q.w + 0.5f * h * dq.w});
+    if (!b.kin) {
+      if (speed2(b) < PHYS_SLEEP_V2) { b.sleepT += h; if (b.sleepT > PHYS_SLEEP_TIME) { b.asleep = true; b.v = b.w = V{0, 0, 0}; } }
+      else b.sleepT = 0;
+    }
+  }
+  updateEvents();
+}
+
+// Freezes bodies farther than freezeR from the camera and thaws them below freezeR * freezeHyst. Runs once per stepWorld (cheap: O(bodies)).
+// Static, kinematic (bound "toBody") and noFreeze bodies are never touched. Turning the feature off (or losing the camera) thaws everything.
+static void freezeBody(Body& b) { b.frozen = true; b.v = b.w = V{0, 0, 0}; b.force = V{0, 0, 0}; b.pPrev = b.p; b.qPrev = b.q; }
+static void thawBody(Body& b) { b.frozen = false; wakeBody(b); }
+static void updateAutoFreeze() {
+  const bool on = W->freezeOn && W->hasCam;
+  const float R2 = W->freezeR * W->freezeR, U = W->freezeR * W->freezeHyst, U2 = U * U;
+  W->nFrozen = 0;
+  for (int i = 0; i < W->nB; ++i) {
+    Body& b = W->B[i]; if (!b.used) continue;
+    if (!on || b.isStatic || b.kin || b.noFreeze) { if (b.frozen) thawBody(b); continue; }
+    const V d = b.p - W->cam; const float d2 = dot(d, d);
+    if (!b.frozen) { if (d2 > R2) freezeBody(b); }
+    else if (d2 <= U2) thawBody(b);
+    if (b.frozen) ++W->nFrozen;
+  }
+}
+
+static int stepWorld(float dt) {
+  if (!W) return 0;
+  updateAutoFreeze();
+  W->acc += clampf(dt, 0, 0.25f); int n = 0; const int64_t t0 = PHYS_NOW();
+  while (W->acc >= PHYS_FIXED_DT && n < PHYS_MAX_STEPS) {
+    for (int i = 0; i < W->nB; ++i) { W->B[i].pPrev = W->B[i].p; W->B[i].qPrev = W->B[i].q; }
+    for (int s = 0; s < W->subs; ++s) subStep(PHYS_FIXED_DT / W->subs);
+    for (int i = 0; i < W->nB; ++i) W->B[i].force = {0, 0, 0};
+    W->acc -= PHYS_FIXED_DT; ++n;
+    if (W->budgetUs > 0 && PHYS_NOW() - t0 > W->budgetUs) { W->acc = 0; break; }   // governor: drop the backlog
+  }
+  if (W->acc >= PHYS_FIXED_DT) W->acc = fmodf(W->acc, PHYS_FIXED_DT);
+  return n;
+}
+
+// ---------------------------------------------------------------- world / bodies
+static void setQuality(int level) {   // 0 low, 1 medium, 2 high
+  static const int it[3] = {3, 4, 6}, sb[3] = {1, 1, 3}, cp[3] = {3, 4, 8};
+  W->iters = it[level]; W->subs = sb[level]; W->cpp = cp[level];
+}
+static void shutdown() {
+  if (!W) return;
+  for (int i = 0; i < W->nB; ++i) if (W->B[i].used) freeMesh(W->B[i].mesh);
+  PHYS_FREE(W->B); PHYS_FREE(W->Iw); PHYS_FREE(W); W = nullptr;
+}
+static bool init(int maxBodies, V g, int quality) {
+  shutdown();
+  W = (World*)PHYS_ALLOC(sizeof(World)); if (!W) return false;
+  memset(W, 0, sizeof(World));
+  W->B = (Body*)PHYS_ALLOC(sizeof(Body) * maxBodies); W->Iw = (float(*)[9])PHYS_ALLOC(sizeof(float) * 9 * maxBodies);
+  if (!W->B || !W->Iw) { shutdown(); return false; }
+  for (int i = 0; i < maxBodies; ++i) new (&W->B[i]) Body();
+  W->nB = maxBodies; W->g = g; setQuality(quality);
+  W->hasCam = false; W->cullOn = true; W->cullR = PHYS_MESH_CULL_RADIUS;
+  W->freezeOn = true; W->freezeR = PHYS_AUTOFREEZE_RADIUS; W->freezeHyst = PHYS_AUTOFREEZE_HYST;
+  return true;
+}
+static int addBody(const Body& proto) {
+  for (int i = 0; i < W->nB; ++i) if (!W->B[i].used) {
+    uint32_t gen = W->B[i].gen + 1; W->B[i] = proto; W->B[i].used = true; W->B[i].gen = gen;
+    W->B[i].pPrev = W->B[i].p; W->B[i].qPrev = W->B[i].q; return i;
+  }
+  return -1;
+}
+static void dropContacts(int i) {   // teleport: forget the warm-start impulses of body i
+  for (int k = 0; k < W->nC; ++k) if (W->C[k].a == i || W->C[k].b == i) W->C[k].jn = W->C[k].jt0 = W->C[k].jt1 = 0;
+}
+static void removeBody(int i) {
+  Body& b = W->B[i]; if (!b.used) return;
+  freeMesh(b.mesh); uint32_t gen = b.gen; b = Body(); b.gen = gen;
+  for (int k = 0; k < W->nC; ++k) if (W->C[k].a == i || W->C[k].b == i) { W->C[k] = W->C[--W->nC]; --k; }
+  W->nP = 0;
+}
+
+// ---------------------------------------------------------------- raycast
+static bool rayBody(const Body& b, V o, V d, float maxT, float& t, V& n, int& tri) {
+  tri = -1;
+  if (b.type == PLANE) {
+    float dn = dot(b.pn, d); if (dn >= -1e-8f) return false;
+    t = (b.pd - dot(b.pn, o)) / dn; n = b.pn; return t >= 0 && t <= maxT;
+  }
+  if (b.type == BOX) {
+    Bx x = boxOf(b); V lo = boxLocal(x, o), ld{dot(d, x.ax[0]), dot(d, x.ax[1]), dot(d, x.ax[2])};
+    float t0 = 0, t1 = maxT; int ax = -1; float sg = 1;
+    for (int i = 0; i < 3; ++i) {
+      float oi = at(lo, i), di = at(ld, i), hi = at(x.h, i);
+      if (fabsf(di) < 1e-9f) { if (fabsf(oi) > hi) return false; continue; }
+      float ta = (-hi - oi) / di, tb = (hi - oi) / di, s = -1; if (ta > tb) { float k = ta; ta = tb; tb = k; s = 1; }
+      if (ta > t0) { t0 = ta; ax = i; sg = s; }
+      if (tb < t1) t1 = tb;
+      if (t0 > t1) return false;
+    }
+    if (ax < 0) return false;   // origin inside the box
+    t = t0; n = x.ax[ax] * sg; return true;
+  }
+  if (b.type == ROUND) {
+    V c = wc(b); Q qi = qconj(b.q); V lo = qrot(qi, o - c), ld = qrot(qi, d); float best = 1e30f; V bn{0, 1, 0};
+    auto sphere = [&](V ctr) {
+      V m = lo - ctr; float bb = dot(m, ld), cc = dot(m, m) - b.r * b.r, disc = bb * bb - cc;   // ld is unit
+      if (cc > 0 && disc >= 0) { float s = -bb - sqrtf(disc); if (s >= 0 && s < best) { best = s; bn = norm((lo + ld * s) - ctr); } }
+    };
+    sphere(V{0, b.hs, 0}); sphere(V{0, -b.hs, 0});
+    float A = ld.x * ld.x + ld.z * ld.z, Bq = lo.x * ld.x + lo.z * ld.z, C = lo.x * lo.x + lo.z * lo.z - b.r * b.r;
+    if (A > 1e-9f && C > 0) {
+      float disc = Bq * Bq - A * C;
+      if (disc >= 0) { float s = (-Bq - sqrtf(disc)) / A; V p = lo + ld * s; if (s >= 0 && s < best && fabsf(p.y) <= b.hs) { best = s; bn = norm(V{p.x, 0, p.z}); } }
+    }
+    if (best > maxT) return false;
+    t = best; n = qrot(b.q, bn); return true;
+  }
+  // mesh: walk the grid cells under the segment's bounding box
+  Mesh* m = b.mesh; V e = o + d * maxT, lo{fminf(o.x, e.x), fminf(o.y, e.y), fminf(o.z, e.z)}, hi{fmaxf(o.x, e.x), fmaxf(o.y, e.y), fmaxf(o.z, e.z)};
+  float best = maxT + 1; bool hit = false;
+  meshQuery(m, lo, hi, [&](int ti) {
+    const float* f = m->tri + ti * 9; V a{f[0], f[1], f[2]}, bb{f[3], f[4], f[5]}, c{f[6], f[7], f[8]};
+    V e1 = bb - a, e2 = c - a, pv = cross(d, e2); float det = dot(e1, pv);
+    if (fabsf(det) < 1e-9f) return true;
+    float inv = 1.0f / det; V tv = o - a; float u = dot(tv, pv) * inv; if (u < 0 || u > 1) return true;
+    V qv = cross(tv, e1); float v = dot(d, qv) * inv; if (v < 0 || u + v > 1) return true;
+    float s = dot(e2, qv) * inv; if (s < 0 || s >= best) return true;
+    V N = norm(cross(e1, e2)); if (m->single && dot(N, d) > 0) return true;
+    best = s; hit = true; n = dot(N, d) > 0 ? -N : N; tri = ti; return true;
+  });
+  if (hit) t = best;
+  return hit;
+}
+static bool raycast(V o, V d, float maxT, uint32_t mask, int ignore, Hit& h) {
+  d = norm(d); h.body = -1; float best = maxT;
+  for (int i = 0; i < W->nB; ++i) {
+    const Body& b = W->B[i]; if (!b.used || i == ignore || !(b.layer & mask)) continue;
+    float t; V n; int tri;
+    if (rayBody(b, o, d, best, t, n, tri) && t <= best) { best = t; h.body = i; h.t = t; h.n = n; h.tri = tri; }
+  }
+  if (h.body >= 0) h.p = o + d * h.t;
+  return h.body >= 0;
+}
+} // namespace phys
+// PHYS_CORE_END ==============================================================
+// ===== PHYSICS Lua API (the engine itself is the block just above) =====================================
+// Everything below lives in namespace physlua: the Arduino prototype generator hoists prototypes of global functions to the top
+// of the sketch (before phys:: / PhysBind exist) and would break the build; namespaced functions are left alone.
+namespace physlua {
+// Globals Physics_*, userdata RigidBody. Physics never calls Lua from inside the step: events are queued (Physics_PollEvents).
+using phys::operator+; using phys::operator-; using phys::operator*;   // Vec3 lives in the global namespace: ADL cannot find them
+#define LUA_RIGIDBODY_MT "RigidBody"
+#define PHYS_MAX_BODIES 256
+#define PHYS_WEAK_KEY "phys_bodies"      // registry: weak table idx+1 -> RigidBody userdata (events/raycast hand back the same object)
+
+struct LuaBody { int idx; uint32_t gen, world; };
+struct PhysBind {
+  int ref = LUA_NOREF;                   // registry ref to the Model3D / instance userdata (keeps it alive)
+  phys::V off{0, 0, 0}, scale{1, 1, 1}; phys::Q rot{0, 0, 0, 1};
+  bool hasScale = false, local = true, syncPos = true, syncRot = true, interp = true, toBody = false;
+  float mass = 0;                        // restored by unbind() after a "toBody" bind
+};
+static PhysBind* gPhysBinds = nullptr;
+static uint32_t gPhysWorld = 0;
+static bool gPhysDebug = false;
+
+static void physUnbind(lua_State* L, int i) {
+  PhysBind& bd = gPhysBinds[i];
+  if (bd.ref != LUA_NOREF) luaL_unref(L, LUA_REGISTRYINDEX, bd.ref);
+  if (bd.toBody && phys::W) { phys::Body& b = phys::W->B[i]; b.kin = false; phys::setMass(b, bd.mass); }
+  bd = PhysBind();
+}
+static void physShutdown() {            // called after lua_close(): the registry refs died with the VM
+  phys::shutdown(); PHYS_FREE(gPhysBinds); gPhysBinds = nullptr;
+}
+
+static phys::Body& physBody(lua_State* L, int arg, int* idx = nullptr) {
+  LuaBody* u = (LuaBody*)luaL_checkudata(L, arg, LUA_RIGIDBODY_MT);
+  if (!phys::W || u->world != gPhysWorld || u->idx < 0 || !phys::W->B[u->idx].used || phys::W->B[u->idx].gen != u->gen)
+    luaL_error(L, "RigidBody was removed");
+  if (idx) *idx = u->idx;
+  return phys::W->B[u->idx];
+}
+static void physNeedWorld(lua_State* L) { if (!phys::W) luaL_error(L, "Physics_Init() first"); }
+
+// ---- argument helpers ----
+static bool physVec(lua_State* L, int t, const char* key, phys::V& o) {
+  lua_getfield(L, t, key); bool ok = lua_istable(L, -1);
+  if (ok) { lua_rawgeti(L, -1, 1); lua_rawgeti(L, -2, 2); lua_rawgeti(L, -3, 3);
+    o = {(float)luaL_checknumber(L, -3), (float)luaL_checknumber(L, -2), (float)luaL_checknumber(L, -1)}; lua_pop(L, 3); }
+  lua_pop(L, 1); return ok;
+}
+static float physNum(lua_State* L, int t, const char* key, float def) {
+  lua_getfield(L, t, key); float v = lua_isnumber(L, -1) ? (float)lua_tonumber(L, -1) : def; lua_pop(L, 1); return v;
+}
+static bool physBool(lua_State* L, int t, const char* key, bool def) {
+  lua_getfield(L, t, key); bool v = lua_isnil(L, -1) ? def : lua_toboolean(L, -1) != 0; lua_pop(L, 1); return v;
+}
+static bool physBool3(lua_State* L, int t, const char* key, bool* o) {   // {true,false,true}
+  lua_getfield(L, t, key); bool ok = lua_istable(L, -1);
+  if (ok) for (int i = 0; i < 3; ++i) { lua_rawgeti(L, -1, i + 1); o[i] = lua_toboolean(L, -1) != 0; lua_pop(L, 1); }
+  lua_pop(L, 1); return ok;
+}
+static phys::V physArgV(lua_State* L, int a) { return {(float)luaL_checknumber(L, a), (float)luaL_checknumber(L, a + 1), (float)luaL_checknumber(L, a + 2)}; }
+
+// ---- mesh collider: private world-space copy of the model's triangles ----
+static phys::Mesh* physBuildMesh(lua_State* L, int arg, phys::V size, phys::V pos, bool single) {
+  Model* m = checkModelPtr(L, arg);
+  if (!m->loaded()) luaL_error(L, "Physics_NewBody: model is not loaded");
+  int n = 0; for (int i = 0; i < m->mlCount; ++i) n += m->ml[i].nt;
+  if (n <= 0) luaL_error(L, "Physics_NewBody: model has no triangles");
+  if (n > PHYS_MAX_MESH_TRIS) luaL_error(L, "Physics_NewBody: mesh has %d triangles (max %d)", n, (int)PHYS_MAX_MESH_TRIS);
+  phys::Mesh* ms = (phys::Mesh*)PHYS_ALLOC(sizeof(phys::Mesh));
+  if (ms) { new (ms) phys::Mesh(); ms->tri = (float*)PHYS_ALLOC((size_t)n * 36); }
+  if (!ms || !ms->tri) { phys::freeMesh(ms); luaL_error(L, "Physics_NewBody: out of memory"); }
+  const Mat4 M = matMul(m->getModelMatrix(), matScale(size.x, size.y, size.z));
+  float* o = ms->tri;
+  for (int i = 0; i < m->mlCount; ++i) {
+    const Meshlet& s = m->ml[i]; const Vtx* vb = m->vpool + s.vOff; const uint8_t* tp = m->tpool + 3 * (size_t)s.tOff;
+    for (int t = 0; t < s.nt; ++t) for (int k = 0; k < 3; ++k) {
+      const Vtx& v = vb[tp[t * 3 + k]];
+      for (int r = 0; r < 3; ++r) *o++ = M.m[r][0] * v.x + M.m[r][1] * v.y + M.m[r][2] * v.z + M.m[r][3] + (&pos.x)[r];
+    }
+  }
+  ms->n = n; ms->single = single;
+  if (!phys::meshBuildGrid(ms)) { phys::freeMesh(ms); luaL_error(L, "Physics_NewBody: out of memory building mesh grid"); }
+  return ms;
+}
+
+// ---- Physics_Init{ maxBodies, gravity, quality } ----
+static int physQualityArg(lua_State* L, const char* s) {
+  if (!strcmp(s, "low")) return 0; if (!strcmp(s, "medium")) return 1; if (!strcmp(s, "high")) return 2;
+  return luaL_error(L, "quality must be \"low\", \"medium\" or \"high\"");
+}
+static int l_Physics_Init(lua_State* L) {
+  int maxB = 64; phys::V g{0, -9.8f, 0}; int q = 1;
+  bool cfgCull = true, cfgFreeze = true; float cfgCullR = PHYS_MESH_CULL_RADIUS, cfgFreezeR = PHYS_AUTOFREEZE_RADIUS, cfgHyst = PHYS_AUTOFREEZE_HYST;
+  if (lua_istable(L, 1)) {
+    maxB = (int)physNum(L, 1, "maxBodies", 64); physVec(L, 1, "gravity", g);
+    lua_getfield(L, 1, "quality"); if (lua_isstring(L, -1)) q = physQualityArg(L, lua_tostring(L, -1)); lua_pop(L, 1);
+    cfgCull = physBool(L, 1, "meshCull", true); cfgCullR = physNum(L, 1, "meshCullRadius", PHYS_MESH_CULL_RADIUS);
+    cfgFreeze = physBool(L, 1, "autoFreeze", true); cfgFreezeR = physNum(L, 1, "autoFreezeRadius", PHYS_AUTOFREEZE_RADIUS);
+    cfgHyst = physNum(L, 1, "autoFreezeHysteresis", PHYS_AUTOFREEZE_HYST);
+    if (cfgCullR <= 0 || cfgFreezeR <= 0) return luaL_error(L, "Physics_Init: meshCullRadius / autoFreezeRadius must be > 0");
+    cfgHyst = phys::clampf(cfgHyst, 0.5f, 1.0f);
+  }
+  if (maxB < 1 || maxB > PHYS_MAX_BODIES) return luaL_error(L, "maxBodies must be 1..%d", PHYS_MAX_BODIES);
+  if (phys::W) { for (int i = 0; i < phys::W->nB; ++i) physUnbind(L, i); }
+  PHYS_FREE(gPhysBinds); gPhysBinds = nullptr;
+  if (!phys::init(maxB, g, q)) return luaL_error(L, "Physics_Init: out of memory");
+  phys::W->cullOn = cfgCull; phys::W->cullR = cfgCullR; phys::W->freezeOn = cfgFreeze; phys::W->freezeR = cfgFreezeR; phys::W->freezeHyst = cfgHyst;
+  gPhysBinds = (PhysBind*)PHYS_ALLOC(sizeof(PhysBind) * maxB);
+  if (!gPhysBinds) { phys::shutdown(); return luaL_error(L, "Physics_Init: out of memory"); }
+  for (int i = 0; i < maxB; ++i) new (&gPhysBinds[i]) PhysBind();
+  ++gPhysWorld;
+  lua_newtable(L); lua_newtable(L); lua_pushstring(L, "v"); lua_setfield(L, -2, "__mode"); lua_setmetatable(L, -2);
+  lua_setfield(L, LUA_REGISTRYINDEX, PHYS_WEAK_KEY);
+  return 0;
+}
+static int l_Physics_SetGravity(lua_State* L) {
+  physNeedWorld(L); phys::W->g = physArgV(L, 1);
+  for (int i = 0; i < phys::W->nB; ++i) phys::wakeBody(phys::W->B[i]);
+  return 0;
+}
+static int l_Physics_SetQuality(lua_State* L) { physNeedWorld(L); phys::setQuality(physQualityArg(L, luaL_checkstring(L, 1))); return 0; }
+static int l_Physics_SetBudget(lua_State* L) { physNeedWorld(L); phys::W->budgetUs = (int64_t)luaL_checkinteger(L, 1); return 0; }
+// Physics_SetMeshCull(enabled [, radius]) -> previous enabled
+//   Mesh colliders ignore triangles farther than `radius` (default PHYS_MESH_CULL_RADIUS) from the camera. Radius <= 0 keeps the current one.
+//   With auto-freeze on, the effective radius is never smaller than autoFreezeRadius + the body's size, so simulated bodies keep their ground.
+//   With auto-freeze OFF, a body beyond the radius no longer collides with meshes (it falls through): keep both on, or exempt the body.
+static int l_Physics_SetMeshCull(lua_State* L) {
+  physNeedWorld(L); const bool old = phys::W->cullOn;
+  phys::W->cullOn = lua_toboolean(L, 1) != 0;
+  const float r = (float)luaL_optnumber(L, 2, 0.0); if (r > 0) phys::W->cullR = r;
+  lua_pushboolean(L, old); return 1;
+}
+// Physics_GetMeshCull() -> enabled, radius
+static int l_Physics_GetMeshCull(lua_State* L) { physNeedWorld(L); lua_pushboolean(L, phys::W->cullOn); lua_pushnumber(L, phys::W->cullR); return 2; }
+// Physics_SetAutoFreeze(enabled [, radius [, hysteresis]]) -> previous enabled
+//   Dynamic bodies farther than `radius` from the camera are frozen (no gravity / integration, immovable) and thaw again below
+//   radius * hysteresis (0.5..1, default 0.9). Radius <= 0 / hysteresis nil keep the current values. Disabling thaws every frozen body.
+//   Static, kinematic ("toBody") and body:setAutoFreeze(false) bodies are never frozen. Inactive until Init3DRenderer() (needs a camera).
+static int l_Physics_SetAutoFreeze(lua_State* L) {
+  physNeedWorld(L); const bool old = phys::W->freezeOn;
+  phys::W->freezeOn = lua_toboolean(L, 1) != 0;
+  const float r = (float)luaL_optnumber(L, 2, 0.0); if (r > 0) phys::W->freezeR = r;
+  if (!lua_isnoneornil(L, 3)) phys::W->freezeHyst = phys::clampf((float)luaL_checknumber(L, 3), 0.5f, 1.0f);
+  if (!phys::W->freezeOn) phys::updateAutoFreeze();   // thaw now, not on the next step
+  lua_pushboolean(L, old); return 1;
+}
+// Physics_GetAutoFreeze() -> enabled, radius, hysteresis, frozenCount (as of the last Physics_Step)
+static int l_Physics_GetAutoFreeze(lua_State* L) {
+  physNeedWorld(L); lua_pushboolean(L, phys::W->freezeOn); lua_pushnumber(L, phys::W->freezeR); lua_pushnumber(L, phys::W->freezeHyst);
+  lua_pushinteger(L, phys::W->nFrozen); return 4;
+}
+static int l_Physics_DebugDraw(lua_State* L) { gPhysDebug = lua_isnoneornil(L, 1) ? true : lua_toboolean(L, 1) != 0; return 0; }
+
+// ---- Physics_NewBody{...} ----
+static int l_Physics_NewBody(lua_State* L) {
+  luaL_checktype(L, 1, LUA_TTABLE); physNeedWorld(L);
+  phys::Body b; phys::V v{0, 0, 0}, size{1, 1, 1}; bool isStatic = physBool(L, 1, "static", false);
+  lua_getfield(L, 1, "shape");
+  if (lua_isstring(L, -1)) {
+    const char* s = lua_tostring(L, -1);
+    if (!strcmp(s, "sphere")) { b.type = phys::ROUND; b.r = physNum(L, 1, "radius", 0.5f); b.hs = 0; }
+    else if (!strcmp(s, "capsule")) {
+      b.type = phys::ROUND; b.r = physNum(L, 1, "radius", 0.5f); b.hs = fmaxf(0.0f, physNum(L, 1, "height", 2 * b.r) * 0.5f - b.r);
+    } else if (!strcmp(s, "box")) { b.type = phys::BOX; physVec(L, 1, "size", size); b.half = size * 0.5f; }
+    else if (!strcmp(s, "plane")) {
+      b.type = phys::PLANE; isStatic = true; phys::V n{0, 1, 0}; physVec(L, 1, "normal", n); b.pn = phys::norm(n); b.pd = physNum(L, 1, "offset", 0);
+    } else return luaL_error(L, "Physics_NewBody: unknown shape '%s'", s);
+    if (b.r <= 0 || b.half.x <= 0 || b.half.y <= 0 || b.half.z <= 0) return luaL_error(L, "Physics_NewBody: dimensions must be > 0");
+  } else if (lua_isuserdata(L, -1)) {
+    if (!isStatic) return luaL_error(L, "Physics_NewBody: a mesh collider must be static=true");
+    phys::V pos{0, 0, 0}; physVec(L, 1, "size", size); physVec(L, 1, "pos", pos);
+    b.type = phys::MESH; b.mesh = physBuildMesh(L, lua_absindex(L, -1), size, pos, physBool(L, 1, "singleSided", false));
+  } else return luaL_error(L, "Physics_NewBody: shape must be a string or a Model3D");
+  lua_pop(L, 1);
+  b.isStatic = isStatic; b.layer = (uint32_t)physNum(L, 1, "layer", isStatic ? 1.0f : 2.0f);
+  b.e = physNum(L, 1, "restitution", 0.3f); b.mu = physNum(L, 1, "friction", 0.5f);
+  if (b.type != phys::MESH && physVec(L, 1, "pos", v)) b.p = v;
+  if (physVec(L, 1, "rot", v)) b.q = phys::qFromEuler(v);
+  physVec(L, 1, "shapeOffset", b.off);
+  physBool3(L, 1, "lockPos", b.lockP); physBool3(L, 1, "lockRot", b.lockR);
+  phys::setMass(b, physNum(L, 1, "mass", 1.0f));
+  int i = phys::addBody(b);
+  if (i < 0) { phys::freeMesh(b.mesh); return luaL_error(L, "Physics_NewBody: too many bodies"); }
+  gPhysBinds[i] = PhysBind();
+  LuaBody* u = (LuaBody*)lua_newuserdata(L, sizeof(LuaBody));
+  u->idx = i; u->gen = phys::W->B[i].gen; u->world = gPhysWorld; luaL_setmetatable(L, LUA_RIGIDBODY_MT);
+  lua_getfield(L, LUA_REGISTRYINDEX, PHYS_WEAK_KEY); lua_pushvalue(L, -2); lua_rawseti(L, -2, i + 1); lua_pop(L, 1);
+  return 1;
+}
+
+// ---- body methods ----
+static int l_body_gc(lua_State* L) {
+  LuaBody* u = (LuaBody*)luaL_checkudata(L, 1, LUA_RIGIDBODY_MT);
+  if (phys::W && gPhysBinds && u->world == gPhysWorld && u->idx >= 0 && phys::W->B[u->idx].used && phys::W->B[u->idx].gen == u->gen) {
+    physUnbind(L, u->idx); phys::removeBody(u->idx);
+  }
+  u->idx = -1; return 0;
+}
+static int l_body_remove(lua_State* L) { int i; physBody(L, 1, &i); physUnbind(L, i); phys::removeBody(i); ((LuaBody*)lua_touserdata(L, 1))->idx = -1; return 0; }
+static int l_body_setPosition(lua_State* L) {
+  int i; phys::Body& b = physBody(L, 1, &i); b.p = b.pPrev = physArgV(L, 2); phys::wakeBody(b); phys::dropContacts(i); return 0;
+}
+static int l_body_setRotation(lua_State* L) {
+  int i; phys::Body& b = physBody(L, 1, &i); b.q = b.qPrev = phys::qFromEuler(physArgV(L, 2)); phys::wakeBody(b); phys::dropContacts(i); return 0;
+}
+static int l_body_setVelocity(lua_State* L) {
+  phys::Body& b = physBody(L, 1); b.v = physArgV(L, 2);
+  for (int k = 0; k < 3; ++k) if (b.lockP[k]) (&b.v.x)[k] = 0;
+  phys::wakeBody(b); return 0;
+}
+static int l_body_applyForce(lua_State* L) {
+  phys::Body& b = physBody(L, 1); if (b.invMass == 0) return 0;
+  b.force = b.force + physArgV(L, 2); phys::wakeBody(b); return 0;
+}
+static int l_body_applyImpulse(lua_State* L) {
+  phys::Body& b = physBody(L, 1); if (b.invMass == 0) return 0;
+  b.v = b.v + phys::mulc(phys::invMassV(b), physArgV(L, 2)); phys::wakeBody(b); return 0;
+}
+static int l_body_getPosition(lua_State* L) { phys::Body& b = physBody(L, 1); lua_pushnumber(L, b.p.x); lua_pushnumber(L, b.p.y); lua_pushnumber(L, b.p.z); return 3; }
+static int l_body_getVelocity(lua_State* L) { phys::Body& b = physBody(L, 1); lua_pushnumber(L, b.v.x); lua_pushnumber(L, b.v.y); lua_pushnumber(L, b.v.z); return 3; }
+static int l_body_getRotation(lua_State* L) {
+  phys::V e = phys::qToEuler(physBody(L, 1).q); lua_pushnumber(L, e.x); lua_pushnumber(L, e.y); lua_pushnumber(L, e.z); return 3;
+}
+// body:setAutoFreeze(enabled): false exempts this body from auto-freeze and from mesh triangle culling (player, camera target...)
+static int l_body_setAutoFreeze(lua_State* L) {
+  phys::Body& b = physBody(L, 1); b.noFreeze = !lua_toboolean(L, 2);
+  if (b.noFreeze && b.frozen) phys::thawBody(b);
+  return 0;
+}
+static int l_body_getAutoFreeze(lua_State* L) { lua_pushboolean(L, !physBody(L, 1).noFreeze); return 1; }
+static int l_body_isFrozen(lua_State* L) { lua_pushboolean(L, physBody(L, 1).frozen); return 1; }
+static int l_body_sleep(lua_State* L) { phys::Body& b = physBody(L, 1); if (!b.kin) { b.asleep = true; b.v = b.w = phys::V{0, 0, 0}; } return 0; }
+static int l_body_wake(lua_State* L) { phys::wakeBody(physBody(L, 1)); return 0; }
+
+// ---- locks ----
+static int l_body_setLockPosition(lua_State* L) {
+  phys::Body& b = physBody(L, 1); for (int k = 0; k < 3; ++k) b.lockP[k] = lua_toboolean(L, 2 + k) != 0; phys::wakeBody(b); return 0;
+}
+static int l_body_setLockRotation(lua_State* L) {
+  phys::Body& b = physBody(L, 1); for (int k = 0; k < 3; ++k) b.lockR[k] = lua_toboolean(L, 2 + k) != 0; phys::wakeBody(b); return 0;
+}
+static int l_body_setLockRotationSpace(lua_State* L) {
+  phys::Body& b = physBody(L, 1); const char* s = luaL_checkstring(L, 2);
+  if (strcmp(s, "world") && strcmp(s, "local")) return luaL_error(L, "space must be \"world\" or \"local\"");
+  b.lockRLocal = !strcmp(s, "local"); phys::wakeBody(b); return 0;
+}
+static void physSetAllLocks(phys::Body& b, bool p, bool r) { for (int k = 0; k < 3; ++k) b.lockP[k] = p, b.lockR[k] = r; phys::wakeBody(b); }
+static int l_body_setLocks(lua_State* L) {
+  phys::Body& b = physBody(L, 1);
+  if (lua_isstring(L, 2)) {
+    const char* s = lua_tostring(L, 2); physSetAllLocks(b, false, false);
+    if (!strcmp(s, "upright")) b.lockR[0] = b.lockR[2] = true;
+    else if (!strcmp(s, "2d_xy")) { b.lockP[2] = true; b.lockR[0] = b.lockR[1] = true; }
+    else if (!strcmp(s, "2d_xz")) { b.lockP[1] = true; b.lockR[0] = b.lockR[2] = true; }
+    else if (!strcmp(s, "pivot")) { for (int k = 0; k < 3; ++k) b.lockP[k] = true; }
+    else if (strcmp(s, "none")) return luaL_error(L, "unknown lock preset '%s'", s);
+  } else { luaL_checktype(L, 2, LUA_TTABLE); physBool3(L, 2, "pos", b.lockP); physBool3(L, 2, "rot", b.lockR); phys::wakeBody(b); }
+  return 0;
+}
+static int l_body_lockAll(lua_State* L) { physSetAllLocks(physBody(L, 1), true, true); return 0; }
+static int l_body_unlockAll(lua_State* L) { physSetAllLocks(physBody(L, 1), false, false); return 0; }
+
+// ---- bind: body <-> Model3D / instance ----
+// Targets: instance -> itself; Model3D with instances -> all of them; Model3D without instances -> itself (same rule as Model3D methods).
+// Non-throwing: a stale model (unloaded / instance cleared) is skipped.
+static int physTargets(lua_State* L, int ref, Model** out) {
+  int n = 0; lua_rawgeti(L, LUA_REGISTRYINDEX, ref);
+  if (LuaModelInst* r = (LuaModelInst*)luaL_testudata(L, -1, LUA_MODEL3D_INST_MT)) {
+    if (r->parent && r->index >= 0 && r->index < r->parent->instCount && r->parent->inst[r->index]) out[n++] = r->parent->inst[r->index];
+  } else if (LuaModel3D* u = (LuaModel3D*)luaL_testudata(L, -1, LUA_MODEL3D_MT)) {
+    if (u->model && u->model->loaded()) {
+      for (int i = 0; i < u->instCount; ++i) if (u->inst[i]) out[n++] = u->inst[i];
+      if (!n) out[n++] = u->model;
+    }
+  }
+  lua_pop(L, 1); return n;
+}
+static int l_body_bind(lua_State* L) {
+  int i; phys::Body& b = physBody(L, 1, &i);
+  if (!luaL_testudata(L, 2, LUA_MODEL3D_MT) && !luaL_testudata(L, 2, LUA_MODEL3D_INST_MT)) return luaL_error(L, "bind: expected a Model3D or instance");
+  physUnbind(L, i);
+  PhysBind& bd = gPhysBinds[i]; bd = PhysBind();
+  lua_pushvalue(L, 2); bd.ref = luaL_ref(L, LUA_REGISTRYINDEX);
+  phys::V v; bool keep = false;
+  if (lua_istable(L, 3)) {
+    if (physVec(L, 3, "offset", v)) bd.off = v;
+    if (physVec(L, 3, "rotation", v)) bd.rot = phys::qFromEuler(v);
+    if (physVec(L, 3, "scale", v)) { bd.scale = v; bd.hasScale = true; }
+    lua_getfield(L, 3, "space"); if (lua_isstring(L, -1)) bd.local = strcmp(lua_tostring(L, -1), "world") != 0; lua_pop(L, 1);
+    lua_getfield(L, 3, "mode"); if (lua_isstring(L, -1)) bd.toBody = !strcmp(lua_tostring(L, -1), "toBody"); lua_pop(L, 1);
+    bd.syncPos = physBool(L, 3, "syncPos", true); bd.syncRot = physBool(L, 3, "syncRot", true);
+    bd.interp = physBool(L, 3, "interpolate", true); keep = physBool(L, 3, "keepCurrent", false);
+  }
+  Model* t[R3D_MAX_INSTANCES + 1];
+  if (keep && physTargets(L, bd.ref, t) > 0) {   // deduce the offsets from the model's current pose
+    phys::Q qm = phys::qFromEuler(t[0]->rotation); phys::V d = phys::V{t[0]->position.x, t[0]->position.y, t[0]->position.z} - b.p;
+    bd.rot = phys::qmul(phys::qconj(b.q), qm); bd.off = bd.local ? phys::qrot(phys::qconj(b.q), d) : d;
+  }
+  if (bd.toBody) { bd.mass = b.invMass > 0 ? 1.0f / b.invMass : 0; b.kin = true; b.invMass = 0; b.invI = {0, 0, 0}; b.asleep = false; }
+  return 0;
+}
+static int l_body_unbind(lua_State* L) { int i; physBody(L, 1, &i); physUnbind(L, i); return 0; }
+static PhysBind& physBindOf(lua_State* L) {
+  int i; physBody(L, 1, &i); if (gPhysBinds[i].ref == LUA_NOREF) luaL_error(L, "RigidBody is not bound"); return gPhysBinds[i];
+}
+static int l_body_setBindOffset(lua_State* L) { physBindOf(L).off = physArgV(L, 2); return 0; }
+static int l_body_setBindRotation(lua_State* L) { physBindOf(L).rot = phys::qFromEuler(physArgV(L, 2)); return 0; }
+static int l_body_setBindScale(lua_State* L) { PhysBind& b = physBindOf(L); b.scale = physArgV(L, 2); b.hasScale = true; return 0; }
+static int l_body_setBindSpace(lua_State* L) {
+  PhysBind& b = physBindOf(L); const char* s = luaL_checkstring(L, 2);
+  if (strcmp(s, "world") && strcmp(s, "local")) return luaL_error(L, "space must be \"world\" or \"local\"");
+  b.local = !strcmp(s, "local"); return 0;
+}
+static int l_body_setBindFlags(lua_State* L) {
+  PhysBind& b = physBindOf(L); luaL_checktype(L, 2, LUA_TTABLE);
+  b.syncPos = physBool(L, 2, "syncPos", b.syncPos); b.syncRot = physBool(L, 2, "syncRot", b.syncRot); b.interp = physBool(L, 2, "interpolate", b.interp); return 0;
+}
+
+// "toBody": the model drives the body, which becomes kinematic: velocity = how far the model moved over the real frame time.
+static void physPreStep(lua_State* L, float dt) {
+  if (dt < 1e-5f) return;
+  Model* t[R3D_MAX_INSTANCES + 1];
+  for (int i = 0; i < phys::W->nB; ++i) {
+    PhysBind& bd = gPhysBinds[i]; phys::Body& b = phys::W->B[i];
+    if (!b.used || bd.ref == LUA_NOREF || !bd.toBody || physTargets(L, bd.ref, t) == 0) continue;
+    phys::Q qt = phys::qmul(phys::qFromEuler(t[0]->rotation), phys::qconj(bd.rot));
+    phys::V pm{t[0]->position.x, t[0]->position.y, t[0]->position.z}, pt = pm - (bd.local ? phys::qrot(qt, bd.off) : bd.off);
+    b.v = bd.syncPos ? (pt - b.p) * (1.0f / dt) : phys::V{0, 0, 0};
+    b.w = phys::V{0, 0, 0};
+    if (bd.syncRot) {
+      phys::Q dq = phys::qmul(qt, phys::qconj(b.q)); if (dq.w < 0) dq = {-dq.x, -dq.y, -dq.z, -dq.w};
+      float s = sqrtf(dq.x * dq.x + dq.y * dq.y + dq.z * dq.z);
+      if (s > 1e-6f) b.w = phys::V{dq.x, dq.y, dq.z} * (2.0f * atan2f(s, dq.w) / (s * dt));
+    }
+  }
+}
+static void physPostStep(lua_State* L) {
+  const float alpha = phys::W->acc / PHYS_FIXED_DT; Model* t[R3D_MAX_INSTANCES + 1];
+  for (int i = 0; i < phys::W->nB; ++i) {
+    PhysBind& bd = gPhysBinds[i]; phys::Body& b = phys::W->B[i];
+    if (!b.used || bd.ref == LUA_NOREF || bd.toBody) continue;
+    const int n = physTargets(L, bd.ref, t); if (!n) continue;
+    phys::V p = b.p; phys::Q q = b.q;
+    if (bd.interp) {
+      p = b.pPrev + (b.p - b.pPrev) * alpha;
+      phys::Q a = b.qPrev; if (a.x * q.x + a.y * q.y + a.z * q.z + a.w * q.w < 0) a = {-a.x, -a.y, -a.z, -a.w};
+      q = phys::qnorm({a.x + (q.x - a.x) * alpha, a.y + (q.y - a.y) * alpha, a.z + (q.z - a.z) * alpha, a.w + (q.w - a.w) * alpha});
+    }
+    const phys::V po = p + (bd.local ? phys::qrot(q, bd.off) : bd.off), eu = phys::qToEuler(phys::qmul(q, bd.rot));
+    for (int k = 0; k < n; ++k) {
+      if (bd.syncPos) t[k]->position = {po.x, po.y, po.z};
+      if (bd.syncRot) t[k]->rotation = {eu.x, eu.y, eu.z};
+      if (bd.hasScale) t[k]->scale = {bd.scale.x, bd.scale.y, bd.scale.z};
+    }
+  }
+}
+
+// ---- step / events / raycast ----
+static int l_Physics_Step(lua_State* L) {
+  luaSwitchCheck(L); physNeedWorld(L);
+  const float dt = (float)luaL_checknumber(L, 1);
+  phys::W->hasCam = gR3DReady;   // camera-distance features need the 3D renderer's camera
+  phys::W->cam = phys::V{camera.position.x, camera.position.y, camera.position.z};
+  physPreStep(L, dt);
+#if PHYS_PROFILE
+  static int64_t t0 = 0; static int frames = 0; if (!t0) t0 = esp_timer_get_time();
+#endif
+  lua_pushinteger(L, phys::stepWorld(dt));
+  physPostStep(L);
+#if PHYS_PROFILE
+  ++frames;
+  if (esp_timer_get_time() - t0 > 1000000) {
+    Serial.printf("[PHYS] %d frames/s | broadphase+narrow %u us, solve %u us (total over the second)\n", frames,
+                  (unsigned)phys::W->usBroad, (unsigned)phys::W->usSolve);
+    phys::W->usBroad = phys::W->usSolve = 0; frames = 0; t0 = esp_timer_get_time();
+  }
+#endif
+  return 1;
+}
+// Physics_PollEvents(function(kind, a, b, x, y, z, impulse) ... end); kind = "begin" | "end"
+static int l_Physics_PollEvents(lua_State* L) {
+  luaL_checktype(L, 1, LUA_TFUNCTION); physNeedWorld(L);
+  lua_getfield(L, LUA_REGISTRYINDEX, PHYS_WEAK_KEY); const int T = lua_gettop(L);
+  while (phys::W->evN > 0) {
+    phys::Ev e = phys::W->ev[phys::W->evHead]; phys::W->evHead = (phys::W->evHead + 1) % PHYS_EVENTS; --phys::W->evN;
+    lua_pushvalue(L, 1); lua_pushstring(L, e.kind ? "end" : "begin"); lua_rawgeti(L, T, e.a + 1); lua_rawgeti(L, T, e.b + 1);
+    if (lua_isnil(L, -1) || lua_isnil(L, -2)) { lua_settop(L, T); continue; }   // a body was garbage-collected meanwhile
+    lua_pushnumber(L, e.p.x); lua_pushnumber(L, e.p.y); lua_pushnumber(L, e.p.z); lua_pushnumber(L, e.imp);
+    lua_call(L, 7, 0);
+  }
+  return 0;
+}
+// Physics_Raycast(ox,oy,oz, dx,dy,dz [, maxDist [, mask [, out | ignoreBody ...]]])
+// -> hit, body, px,py,pz, nx,ny,nz, dist, tri(nil unless mesh)   or fills the reusable `out` table and returns hit
+static int l_Physics_Raycast(lua_State* L) {
+  physNeedWorld(L);
+  const phys::V o = physArgV(L, 1), d = physArgV(L, 4);
+  const float maxT = (float)luaL_optnumber(L, 7, 1000.0); const uint32_t mask = (uint32_t)luaL_optinteger(L, 8, 0xFFFFFFFFll);
+  int out = 0, ignore = -1;
+  for (int a = 9; a <= 10; ++a) { if (lua_istable(L, a)) out = a; else if (luaL_testudata(L, a, LUA_RIGIDBODY_MT)) physBody(L, a, &ignore); }
+  phys::Hit h;
+  if (!phys::raycast(o, d, maxT, mask, ignore, h)) { lua_pushboolean(L, 0); return 1; }
+  lua_getfield(L, LUA_REGISTRYINDEX, PHYS_WEAK_KEY); lua_rawgeti(L, -1, h.body + 1); lua_remove(L, -2);   // [body]
+  if (out) {
+    lua_pushvalue(L, -1); lua_setfield(L, out, "body"); lua_pop(L, 1);
+    const char* k[7] = {"x", "y", "z", "nx", "ny", "nz", "dist"}; const float v[7] = {h.p.x, h.p.y, h.p.z, h.n.x, h.n.y, h.n.z, h.t};
+    for (int i = 0; i < 7; ++i) { lua_pushnumber(L, v[i]); lua_setfield(L, out, k[i]); }
+    if (h.tri >= 0) lua_pushinteger(L, h.tri); else lua_pushnil(L);
+    lua_setfield(L, out, "tri"); lua_pushboolean(L, 1); return 1;
+  }
+  lua_pushboolean(L, 1); lua_insert(L, -2);                                                                  // [true, body]
+  lua_pushnumber(L, h.p.x); lua_pushnumber(L, h.p.y); lua_pushnumber(L, h.p.z);
+  lua_pushnumber(L, h.n.x); lua_pushnumber(L, h.n.y); lua_pushnumber(L, h.n.z); lua_pushnumber(L, h.t);
+  if (h.tri >= 0) lua_pushinteger(L, h.tri); else lua_pushnil(L);
+  return 10;
+}
+// Physics_ScreenToRay(sx, sy) -> ox,oy,oz, dx,dy,dz   (screen pixels, current camera)
+static int l_Physics_ScreenToRay(lua_State* L) {
+  const float sx = (float)luaL_checknumber(L, 1), sy = (float)luaL_checknumber(L, 2);
+  if (!gR3DReady) return luaL_error(L, "Init3DRenderer() first");
+  const phys::V pos{camera.position.x, camera.position.y, camera.position.z};
+  const phys::V f = phys::norm(phys::V{camera.target.x, camera.target.y, camera.target.z} - pos);
+  const phys::V s = phys::norm(phys::cross(f, phys::V{camera.up.x, camera.up.y, camera.up.z})), u = phys::cross(s, f);
+  const float th = tanf(camera.fov * 0.5f), nx = 2.0f * sx / SCR_W - 1.0f, ny = 1.0f - 2.0f * sy / SCR_H;
+  const phys::V d = phys::norm(f + s * (nx * th * ((float)HR_W / HR_H)) + u * (ny * th));
+  lua_pushnumber(L, pos.x); lua_pushnumber(L, pos.y); lua_pushnumber(L, pos.z);
+  lua_pushnumber(L, d.x); lua_pushnumber(L, d.y); lua_pushnumber(L, d.z); return 6;
+}
+
+// ---- debug overlay: runs at the end of Composite3DToFrame so the 2D lines land on top of the 3D layer ----
+// shortcut: round shapes and meshes show their AABB (boxes show real edges); lines are white.
+static void physDebugDraw(lua_State* L) {
+  if (!gPhysDebug || !phys::W || !gR3DReady) return;
+  const Mat4 VP = matMul(perspective(camera.fov, (float)HR_W / HR_H, camera.nearZ, camera.farZ), camera.getViewMatrix());
+  int budget = 300;
+  auto line = [&](phys::V a, phys::V b) {
+    float P[2][3]; const phys::V pt[2] = {a, b};
+    for (int i = 0; i < 2; ++i) {
+      const float cx = VP.m[0][0] * pt[i].x + VP.m[0][1] * pt[i].y + VP.m[0][2] * pt[i].z + VP.m[0][3];
+      const float cy = VP.m[1][0] * pt[i].x + VP.m[1][1] * pt[i].y + VP.m[1][2] * pt[i].z + VP.m[1][3];
+      const float w = VP.m[3][0] * pt[i].x + VP.m[3][1] * pt[i].y + VP.m[3][2] * pt[i].z + VP.m[3][3];
+      if (w < camera.nearZ) return;
+      P[i][0] = (cx / w + 1.0f) * 0.5f * SCR_W; P[i][1] = (1.0f - cy / w) * 0.5f * SCR_H;
+    }
+    if (budget-- <= 0) return;
+    lua_pushcfunction(L, l_drawLine);
+    for (int i = 0; i < 2; ++i) { lua_pushinteger(L, (lua_Integer)P[i][0]); lua_pushinteger(L, (lua_Integer)P[i][1]); }
+    lua_call(L, 4, 0);
+  };
+  static const int E[12][2] = {{0, 1}, {2, 3}, {4, 5}, {6, 7}, {0, 2}, {1, 3}, {4, 6}, {5, 7}, {0, 4}, {1, 5}, {2, 6}, {3, 7}};
+  for (int i = 0; i < phys::W->nB; ++i) {
+    const phys::Body& b = phys::W->B[i]; if (!b.used || b.type == phys::PLANE) continue;
+    phys::V vt[8];
+    if (b.type == phys::BOX) phys::boxVerts(phys::boxOf(b), vt);
+    else { phys::V mn, mx; phys::bodyAABB(b, mn, mx); for (int k = 0; k < 8; ++k) vt[k] = {(k & 1) ? mx.x : mn.x, (k & 2) ? mx.y : mn.y, (k & 4) ? mx.z : mn.z}; }
+    for (int e = 0; e < 12; ++e) line(vt[E[e][0]], vt[E[e][1]]);
+  }
+  for (int i = 0; i < phys::W->nC; ++i) {   // contact points: a small 3D cross
+    const phys::Contact& c = phys::W->C[i]; const float s = 0.08f;
+    line(c.p - phys::V{s, 0, 0}, c.p + phys::V{s, 0, 0}); line(c.p - phys::V{0, s, 0}, c.p + phys::V{0, s, 0});
+  }
+}
+static int l_Composite3DToFrame_dbg(lua_State* L) { const int r = l_Composite3DToFrame(L); physDebugDraw(L); return r; }
+
+static void registerPhysics(lua_State* L) {
+  luaL_newmetatable(L, LUA_RIGIDBODY_MT);
+  lua_pushcfunction(L, l_body_gc); lua_setfield(L, -2, "__gc");
+  lua_newtable(L);
+  static const luaL_Reg M[] = {
+    {"setPosition", l_body_setPosition}, {"setRotation", l_body_setRotation}, {"setVelocity", l_body_setVelocity},
+    {"applyForce", l_body_applyForce}, {"applyImpulse", l_body_applyImpulse}, {"getPosition", l_body_getPosition},
+    {"getVelocity", l_body_getVelocity}, {"getRotation", l_body_getRotation}, {"sleep", l_body_sleep}, {"wake", l_body_wake},
+    {"remove", l_body_remove}, {"bind", l_body_bind}, {"unbind", l_body_unbind}, {"setBindOffset", l_body_setBindOffset},
+    {"setBindRotation", l_body_setBindRotation}, {"setBindScale", l_body_setBindScale}, {"setBindSpace", l_body_setBindSpace},
+    {"setBindFlags", l_body_setBindFlags}, {"setLockPosition", l_body_setLockPosition}, {"setLockRotation", l_body_setLockRotation},
+    {"setLockRotationSpace", l_body_setLockRotationSpace}, {"setLocks", l_body_setLocks}, {"lockAll", l_body_lockAll},
+    {"unlockAll", l_body_unlockAll}, {"setAutoFreeze", l_body_setAutoFreeze}, {"getAutoFreeze", l_body_getAutoFreeze},
+    {"isFrozen", l_body_isFrozen}, {nullptr, nullptr}};
+  luaL_setfuncs(L, M, 0); lua_setfield(L, -2, "__index"); lua_pop(L, 1);
+  lua_register(L, "Physics_Init", l_Physics_Init); lua_register(L, "Physics_Step", l_Physics_Step);
+  lua_register(L, "Physics_SetGravity", l_Physics_SetGravity); lua_register(L, "Physics_NewBody", l_Physics_NewBody);
+  lua_register(L, "Physics_Raycast", l_Physics_Raycast); lua_register(L, "Physics_ScreenToRay", l_Physics_ScreenToRay);
+  lua_register(L, "Physics_PollEvents", l_Physics_PollEvents); lua_register(L, "Physics_DebugDraw", l_Physics_DebugDraw);
+  lua_register(L, "Physics_SetQuality", l_Physics_SetQuality); lua_register(L, "Physics_SetBudget", l_Physics_SetBudget);
+  lua_register(L, "Physics_SetMeshCull", l_Physics_SetMeshCull); lua_register(L, "Physics_GetMeshCull", l_Physics_GetMeshCull);
+  lua_register(L, "Physics_SetAutoFreeze", l_Physics_SetAutoFreeze); lua_register(L, "Physics_GetAutoFreeze", l_Physics_GetAutoFreeze);
+  lua_register(L, "Composite3DToFrame", l_Composite3DToFrame_dbg);   // same name, now also draws the debug overlay
+  lua_pushinteger(L, 1); lua_setglobal(L, "MASK_WORLD"); lua_pushinteger(L, 2); lua_setglobal(L, "MASK_BODY");
+  lua_pushinteger(L, 3); lua_setglobal(L, "MASK_ALL");
+}
+} // namespace physlua
+// ===== end PHYSICS Lua API ========================================================
+
 void registerR3D(lua_State* L) {
   Serial.println("[R3D] registering Model3D"); Serial.flush();
   registerModel3D(L);
@@ -8144,6 +9371,7 @@ void registerR3D(lua_State* L) {
   lua_register(L, "Camera3D_Orbit", l_Camera3D_orbit);
   lua_register(L, "Camera3D_Freecam", l_Camera3D_freecam);
   lua_register(L, "Camera3D_Move", l_Camera3D_move);
+  physlua::registerPhysics(L);   // after Composite3DToFrame: it wraps it with the debug overlay
   Serial.println("[R3D] Registered APIs"); Serial.flush();
 }
 
@@ -8246,6 +9474,7 @@ static void programUnloadKernelState() {
   r3dQueueClear();
   r3dResetLayers();
   r3dShutdown();
+  physlua::physShutdown();
   camera = Camera();
 
   // --- 2D screen: black frame buffers and all dirty-rect / command diff tracking reset ---
