@@ -549,7 +549,7 @@
       "plot": "../gerber/",
       "pos_files": "../materials/",
       "specctra_dsn": "",
-      "step": "C:/Users/rsfis/Desktop/razor32pcb.glb",
+      "step": "C:/Users/rsfis/Desktop/razor32pcb.step",
       "svg": "",
       "vrml": ""
     },
