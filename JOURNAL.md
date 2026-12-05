@@ -7,19 +7,24 @@ created_at: "2026-05-18"
 
 # 2026-11-29: Redesigned the Case
 
-**Total time spent: 2 hours**
+**Total time spent: 12 hours**
 
-29. November
+From 29. November to 05. December
 
 ### Redesigned Case
-I made in blender a new unified case design so it doesn't have a foldable lid, everything is static.
+Since the case was entirely on Blender, because of precision and printing stuff, I decided to remake it entirely on Fusion360.
 
-Then I moved to Fusion360 and created the screw holes.
+I went to the KreativLab in the Goethe Institut on my city, which is an open and free electronics laboratory, in which everyone can use their stuff and tools, like the 3D printer and soldering tools. There, a guy explained me what to do and taught me some Fusion360 basics. Then I redesigned the case inside Fusion360.
 
-![showcase1.png](https://cdn.hackclub.com/01a228af-864d-76c4-af38-9d28c6327288/showcase1.png)
-![showcase2.png](https://cdn.hackclub.com/01a228af-9d78-7497-9969-da16190fd564/showcase2.png)
-![showcase3.png](https://cdn.hackclub.com/01a228af-b052-7e43-b094-28a2e447a6fb/showcase3.png)
-![assembly.png](https://cdn.hackclub.com/01a228af-c24e-72df-9d59-591716356b89/assembly.png)
+At the start, it was pretty difficult to me to work with Fusion, because the 2D sketch workflow to transform into a 3D solid was a remote idea for me.
+
+Then, when the first prototype was ready to print, the lab guy let me use his printer, and this is what we got:
+![first_case_prototype_front.jpeg](https://cdn.hackclub.com/01a2468c-52ee-7c83-9e88-bf5d2917615b/first_case_prototype_front.jpeg)
+![first_case_prototype_right.jpeg](https://cdn.hackclub.com/01a2468c-5219-74e4-9c7d-29b6043d0d14/first_case_prototype_right.jpeg)
+
+With the results of the first case prototype, I started to figure out what I've done incorrectly, and I realized that the screen didn't fit, some screw holes weren't correct, the USB port wasn't in the right size and etc. So, I opened Fusion and started working on a really functional case, and this is what I got rendered:
+![showcase_render_1.PNG](https://cdn.hackclub.com/01a24764-b889-72f4-b167-497be21566e9/showcase_render_1.PNG)
+![showcase_render_2.png](https://cdn.hackclub.com/01a24764-cf68-7ba4-9f50-114fd0c85195/showcase_render_2.png)
 
 # 2026-11-29: Kernel Development III
 
