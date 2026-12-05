@@ -542,8 +542,6 @@ I will use a power bank module to prioritize safety, reduce development risk, an
 
 **Total time spent: 1.0h**
 
-**Total time spent: 1.0h**
-
 Time spent: 1.0h  
 
 In an hour, I made the OS design and pages in paint.
@@ -769,8 +767,6 @@ The code is avaliable on github at tests/3d_models/3d_models.ino
 
 
 # 2026-1-3 - The idea
-
-**Total time spent: 1.0h_**
 
 **Total time spent: 1.0h_**
 
