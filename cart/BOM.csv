@@ -1,8 +1,9 @@
-,Designator,Quantity,Comment,Link,ENTIRE PRICE WITH FREIGHT AND TAXES:,,,
-1,"TFT Screen 3.5"" st7796 320*480 ips ",1,"TFT Screen 3.5"" st7796 320*480 ips Touch",https://pt.aliexpress.com/item/1005005995931721.html?spm=a2g0o.order_list.order_list_main.31.288ecaa4EGynx2&gatewayAdapt=glo2bra,"R$ 90,84",,,
-2,ESP32 S3 8mb PSRAM 16mb Flash,1,ESP32-S3-DevKitC-1 ,https://pt.aliexpress.com/item/1005007215982839.html?spm=a2g0o.order_list.order_list_main.46.288ecaa4EGynx2&gatewayAdapt=glo2bra,"R$ 63,38",,,
-3,Aliexpress parts,1,Pin Headers 1x15 and 1x6; Flat Cable Socket Bottom Connector 14pins; Screws M3x6mm Allen; Push Buttons 6x6x5mm,(Cart image at repo: cart/aliexpress.png),"R$ 129,76",,,
-4,3D Print,2,3D Print Case,~,~,,,
-5,PCB,5,PCB Manufacture Process,~,"$36,35",,,PRICE
-6,Battery 3.7v 3000mah,1,Battery 3000mah 3.7v,https://www.mercadolivre.com.br/1-unidade-505573-2-fios-3000mah-37v-5mm-x-55mm-x-73mm/p/MLB2081347995?pdp_filters=item_id:MLB1929447427,"$12,00",,R$,"552,13"
-7,Battery Charger Module and Step Up Conversor,1,Battery Charger Module and Step Up 3.7v to 5v Conversor,https://www.mercadolivre.com.br/carregador-bateria-de-litio-5v-2a-conversor-step-up-usb-c/p/MLB2071876811?pdp_filters=item_id:MLB4418035779,"$3,42",,USD,"106,59"
+,Designator,Quantity,Comment,Link,ENTIRE PRICE WITH FREIGHT AND TAXES:,,,,,,,
+1,"TFT Screen 3.5"" st7796 320*480 ips ",1,"TFT Screen 3.5"" st7796 320*480 ips Touch",https://pt.aliexpress.com/item/1005005995931721.html?spm=a2g0o.order_list.order_list_main.31.288ecaa4EGynx2&gatewayAdapt=glo2bra,"R$ 90,84",,,,,,,
+2,ESP32 S3 8mb PSRAM 16mb Flash,1,ESP32-S3-DevKitC-1 ,https://pt.aliexpress.com/item/1005007215982839.html?spm=a2g0o.order_list.order_list_main.46.288ecaa4EGynx2&gatewayAdapt=glo2bra,"R$ 63,38",,,,,,,
+3,Aliexpress parts,1,Pin Headers 1x15 and 1x6; Flat Cable Socket Bottom Connector 14pins; Push Buttons 6x6x5mm,https://pt.aliexpress.com/item/32838848588.html; https://pt.aliexpress.com/item/1005006434564327.html; https://pt.aliexpress.com/item/1005006434564327.html; https://pt.aliexpress.com/item/33057124823.html,"$24,03",,,,,,,
+4,3D Print Fillament,1,3D Print Fillament,https://meli.la/2FyKgpM,"R$ 114,90",,,,,,,
+5,PCB,5,PCB Manufacture Process,~,"$36,35",,,PRICE FOR 5PCS,,PRICE FOR 1 COMPUTER,,SPENT ON HACKCLUB
+6,Battery 3.7v 3000mah,1,Battery 3000mah 3.7v,https://www.mercadolivre.com.br/1-unidade-505573-2-fios-3000mah-37v-5mm-x-55mm-x-73mm/p/MLB2081347995?pdp_filters=item_id:MLB1929447427,"$12,00",,R$,"1699,01",,"353,03",,"R$ 797,59"
+7,Battery Charger Module and Step Up Conversor,1,Battery Charger Module and Step Up 3.7v to 5v Conversor,https://www.mercadolivre.com.br/carregador-bateria-de-litio-5v-2a-conversor-step-up-usb-c/p/MLB2071876811?pdp_filters=item_id:MLB4418035779,"$3,42",,USD,~300,,~60,,~139
+8,Aliexpress Parts,1,M3 50pcs 12mm; M1.2 50pcs 6mm; Mini Switches On/Off,https://pt.aliexpress.com/item/1005005070119421.html; https://pt.aliexpress.com/item/1005003205577232.html;https://pt.aliexpress.com/item/1005007009962182.html ,"R$ 96,25",,,,,,,
