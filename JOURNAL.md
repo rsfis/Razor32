@@ -2,10 +2,10 @@
 title: "Fiscion Razor32"
 author: "rsfiscina01"
 description: "Portable Computer"
-created_at: "2026-1-3"
+created_at: "2026-3-1"
 ---
 
-# 2026-29-11: Redesigned the Case
+# 2026-11-29: Redesigned the Case
 
 **Total time spent: 12 hours**
 
@@ -27,7 +27,7 @@ Then, when the first prototype was ready to print, the lab guy let me use his pr
 With the results of the first case prototype, I started to figure out what I've done incorrectly, and I realized that the screen didn't fit, some screw holes weren't correct, the USB port wasn't in the right size and etc. So, I opened Fusion and started working on a really functional case, and this is what I got rendered:
 ![showcase_render_1.PNG](https://cdn.hackclub.com/01a24764-b889-72f4-b167-497be21566e9/showcase_render_1.PNG)
 ![showcase_render_2.png](https://cdn.hackclub.com/01a24764-cf68-7ba4-9f50-114fd0c85195/showcase_render_2.png)
-# 2026-29-11: Kernel Development III
+# 2026-11-29: Kernel Development III
 
 **Total time spent: 4 hours**
 
@@ -49,7 +49,7 @@ An update is only offered if the release version is newer than the running one, 
 If something goes wrong before the new firmware is written (no Wi-Fi, a truncated download, an invalid image), the kernel deletes the temporary files from the SD and restarts, so the system keeps running the current version, since the partition was never switched. There is no automatic rollback yet if a firmware that was written correctly turns out to be faulty.
 
 ![image.png](https://cdn.hackclub.com/01a2289a-ba41-72ca-b113-e75d914185b3/image.png)
-# 2026-25-11: Kernel Development II
+# 2026-11-25: Kernel Development II
 
 **Total time spent: 15 hours**
 
@@ -311,7 +311,7 @@ end
 This is the result of a 3D scene with 3400 triangles, composed of 2 skinned models, one map and one skybox.
 
 ![result3d.jpeg](https://cdn.hackclub.com/01a215f5-82ce-7475-bad7-08780749cbe0/result3d.jpeg)
-# 2026-25-11: PCB Issues
+# 2026-11-25: PCB Issues
 
 **Total time spent: 2 hours**
 
@@ -328,7 +328,7 @@ I can even type down my password on the system and log in!
 ![devlog3.jpeg](https://cdn.hackclub.com/01a21576-7ae6-7b3b-9d26-f29443e0b6ba/devlog3.jpeg)
 ![devlog2.jpeg](https://cdn.hackclub.com/01a21576-7c86-7138-b3bb-1c765faf6241/devlog2.jpeg)
 ![devlog1.jpeg](https://cdn.hackclub.com/01a21576-7b27-7f20-8ca2-90480b5b9d64/devlog1.jpeg)
-# 2026-25-11: Kernel Development I
+# 2026-11-25: Kernel Development I
 
 **Total time spent: 3 hours**
 
@@ -368,7 +368,7 @@ The kernel can search wifi networks, connect to them and forget them using, of c
 ### HOME Page
 We can now enter our password into the log in screen, enter the HOME and move the mouse, connect to the WIFI and Bluetooth, everything based on a GUI.
 
-# 2026-7-6: Solved new unified board DRC isssues, Prices and Nets
+# 2026-06-07: Solved new unified board DRC isssues, Prices and Nets
 
 **Total time spent: 2.07 hours**
 
@@ -385,7 +385,7 @@ https://lapse.hackclub.com/timelapse/W5_5n5CTUVG4
 ![aliexpress.png](https://cdn.hackclub.com/019ea2b7-f2d4-7ab7-8b5e-fdc6fb2e937e/aliexpress.png)
 ![jlc.png](https://cdn.hackclub.com/019ea2b8-041c-721c-b5a9-64914b0c1a9a/jlc.png)
 ![image.png](https://cdn.hackclub.com/019ea2b8-4566-7fc9-b82a-cf74fec8e1da/image.png)
-# 2026-5-6: Unified the 2 PCBS
+# 2026-06-05: Unified the 2 PCBS
 
 **Total time spent: 2 hours**
 
@@ -419,7 +419,7 @@ B.Cu
 ![image.png](https://cdn.hackclub.com/019e9a16-30f5-767a-8891-511ec2bbf898/image.png)
 
 https://lapse.hackclub.com/timelapse/RG1gdj3PHxtt
-# 2026-18-5 - Transference from Blueprint to Forge program
+# 2026-5-18 - Transference from Blueprint to Forge program
 
 **Total time spent: 0.1h_**
 
@@ -432,7 +432,7 @@ Now, Im going to wait anxiously to the final review.
 hahahahahahahahahahahahahahaha
 
 ![image](https://blueprint.hackclub.com/user-attachments/blobs/proxy/eyJfcmFpbHMiOnsiZGF0YSI6MTYwNjU1LCJwdXIiOiJibG9iX2lkIn19--524e89be46406af7e8b07ccf29cad5bd0bef55a9/image.png)
-# 2026-27-2 - System's Kernel and Tests
+# 2026-2-27 - System's Kernel and Tests
 
 **Total time spent: 12.0h_**
 
@@ -503,7 +503,7 @@ And also: the luaHeapUsed variable was being miscounted, causing a memory leak.
 Here is the OS booting and start page:
 ![WhatsApp Image 2026-02-27 at 21.43.36(1)](https://blueprint.hackclub.com/user-attachments/blobs/proxy/eyJfcmFpbHMiOnsiZGF0YSI6MTEyNTcyLCJwdXIiOiJibG9iX2lkIn19--fad7c37d7f5d2ae81a223833f3933576445f9c32/WhatsApp%20Image%202026-02-27%20at%2021.43.36(1).jpeg)
 ![WhatsApp Image 2026-02-27 at 21.43.36](https://blueprint.hackclub.com/user-attachments/blobs/proxy/eyJfcmFpbHMiOnsiZGF0YSI6MTEyNTczLCJwdXIiOiJibG9iX2lkIn19--fc565008f973b24c9f828267c535f0b0d1358455/WhatsApp%20Image%202026-02-27%20at%2021.43.36.jpeg)
-# 2026-12-2 - Powering
+# 2026-2-12 - Powering
 
 **Total time spent: 0.3h_**
 
@@ -521,7 +521,7 @@ This project is gonna be really fat. The lower part will be 4cm tall.
 
 So, the powering chart is like this now:
 ![image](https://blueprint.hackclub.com/user-attachments/blobs/proxy/eyJfcmFpbHMiOnsiZGF0YSI6MTI1MTExLCJwdXIiOiJibG9iX2lkIn19--6597fe36b5fe80526b3fae7c83df5907cb1d0270/image.png)
-# 2026-10-2 - Stickers and Powering Issues
+# 2026-2-10 - Stickers and Powering Issues
 
 **Total time spent: 0.3h_**
 
@@ -538,7 +538,7 @@ Loved the processor one!!
 To frustrate a little bit the day, though, the battery holders didn't work. It just doesn't charge and neither transfers the electricity to the esp32.
 To solve that, I will use a power bank that must have 2 USBS (one for charging, and one for output) and a powering on/off button.
 I will use a power bank module to prioritize safety, reduce development risk, and keep the project scope focused on PCB design, firmware, and system integration. The power bank provides built-in protection and regulated output.
-# 2026-7-2 - OS Design
+# 2026-2-7 - OS Design
 
 **Total time spent: 1.0h**
 
@@ -555,7 +555,7 @@ Login:
 
 Home Page:
 ![image](https://blueprint.hackclub.com/user-attachments/blobs/proxy/eyJfcmFpbHMiOnsiZGF0YSI6OTk2MjgsInB1ciI6ImJsb2JfaWQifX0=--49b55430845738d0b215d3726487313dc5c966ac/image.png)
-# 2026-6-2 - README, Github, Name and Notes for the reviewer
+# 2026-02-06 - README, Github, Name and Notes for the reviewer
 
 **Total time spent: 1.0h_**
 
@@ -573,7 +573,7 @@ Added some notes for the reviewer about why 2 computers and the lack of a correc
 
 Furthermore, I made the wiring diagram for parts out of the pcb.
 ![wiring diagram](https://blueprint.hackclub.com/user-attachments/blobs/proxy/eyJfcmFpbHMiOnsiZGF0YSI6OTkzMTMsInB1ciI6ImJsb2JfaWQifX0=--f7bced60d88d1517b670a2406941892d914df3e7/wiring%20diagram.png)
-# 2026-3-2 - Case Fixes and More PCB Quotings
+# 2026-2-3 - Case Fixes and More PCB Quotings
 
 **Total time spent: 2.0h_**
 
@@ -588,7 +588,7 @@ In addition, to the 3D prints, I found a guy that prints inside Blueprint (I for
 ![imagem_2026-02-03_190743825](https://blueprint.hackclub.com/user-attachments/blobs/proxy/eyJfcmFpbHMiOnsiZGF0YSI6OTc4MDQsInB1ciI6ImJsb2JfaWQifX0=--3cc36f9502937673fe28ba041904c46183192d18/imagem_2026-02-03_190743825.png)
 
 ![imagem_2026-02-03_190820493](https://blueprint.hackclub.com/user-attachments/blobs/proxy/eyJfcmFpbHMiOnsiZGF0YSI6OTc4MDUsInB1ciI6ImJsb2JfaWQifX0=--5e55f74c9a0d1fba02d5b3f738c5a6e715640430/imagem_2026-02-03_190820493.png)
-# 2026-31-1 - First Firmware steps and OS
+# 2026-1-31 - First Firmware steps and OS
 
 **Total time spent: 6.0h_**
 
@@ -611,7 +611,7 @@ There will be a ton of external functions which could be used to create the apps
 This is the base of the firmware. So far it has only the screen and sd init, interpreter starter and one external function: endProgram() to end the VM.
 
 ![imagem_2026-01-31_182833809](https://blueprint.hackclub.com/user-attachments/blobs/proxy/eyJfcmFpbHMiOnsiZGF0YSI6OTU4NjksInB1ciI6ImJsb2JfaWQifX0=--957d23f0206282a48f3ed2b585673e3b99ef78ae/imagem_2026-01-31_182833809.png)
-# 2026-30-1 - Tracked Prices
+# 2026-1-30 - Tracked Prices
 
 **Total time spent: 5.0h_**
 
@@ -634,7 +634,7 @@ The screen: ~140 reais (paid by me)
 The ESP32: ~90 reais (paid by me)
 
 ![imagem_2026-01-30_211424497](https://blueprint.hackclub.com/user-attachments/blobs/proxy/eyJfcmFpbHMiOnsiZGF0YSI6OTU0NTEsInB1ciI6ImJsb2JfaWQifX0=--8c480420b0e525c17d8782693c50ae5fa6362665/imagem_2026-01-30_211424497.png)
-# 2026-26-1 - Design Edited and More Powering Tests
+# 2026-01-26 - Design Edited and More Powering Tests
 
 **Total time spent: 2.5h_**
 
@@ -648,7 +648,7 @@ I made a chart about the powering:
 ![imagem_2026-01-26_164341373](https://blueprint.hackclub.com/user-attachments/blobs/proxy/eyJfcmFpbHMiOnsiZGF0YSI6OTIyMDAsInB1ciI6ImJsb2JfaWQifX0=--f1d5ed56aafea86e646d89e5facfebdd9489e9de/imagem_2026-01-26_164341373.png)
 Powering looks decent and so the battery duration.
 
-# 2026-25-1 - Design
+# 2026-1-25 - Design
 
 **Total time spent: 4.0h_**
 
@@ -676,7 +676,7 @@ I also made some modifications on the PCB (Cut a hole on the PCB to pass the USB
 ![image](https://blueprint.hackclub.com/user-attachments/blobs/proxy/eyJfcmFpbHMiOnsiZGF0YSI6MTE1MTI2LCJwdXIiOiJibG9iX2lkIn19--a9698914f51cd54f19db0e5f263cfd2db0b42320/image.png)
 
 
-# 2026-23-1 - Main PCB
+# 2026-01-23 - Main PCB
 
 **Total time spent: 4.0h_**
 
@@ -699,7 +699,7 @@ I still haven't figured out how to power the device inside a small case. AA rech
 ![Captura de tela 2026-01-24 215636](https://blueprint.hackclub.com/user-attachments/blobs/proxy/eyJfcmFpbHMiOnsiZGF0YSI6OTA0NzUsInB1ciI6ImJsb2JfaWQifX0=--9a6e509a2bff8d439121e55667efe845e7c6a250/Captura%20de%20tela%202026-01-24%20215636.png)
 
 
-# 2026-19-1 - Keyboard PCB
+# 2026-1-19 - Keyboard PCB
 
 **Total time spent: 8.0h_**
 
@@ -735,7 +735,7 @@ So, basically this PCB have the push buttons and the pin header connector, which
 ![Captura de tela 2026-01-24 215708](https://blueprint.hackclub.com/user-attachments/blobs/proxy/eyJfcmFpbHMiOnsiZGF0YSI6OTA0NzIsInB1ciI6ImJsb2JfaWQifX0=--ee4ffd9532ae39152e276f660a2b885854b54427/Captura%20de%20tela%202026-01-24%20215708.png)
 
 
-# 2026-4-1 - Screen Testing
+# 2026-1-4 - Screen Testing
 
 **Total time spent: 8.0h_**
 
@@ -766,7 +766,7 @@ When I changed the orders: Perfect pixels and render.
 The code is avaliable on github at tests/3d_models/3d_models.ino
 
 
-# 2026-3-1 - The idea
+# 2026-1-3 - The idea
 
 **Total time spent: 1.0h_**
 
