@@ -338,12 +338,12 @@ From 16. Nov. 2026 until 20. Nov. 2026
 
 Now I have all the hardware assembled required, we can proceed with the kernel/firmware development.
 
-# Terms Definitions
+## Terms Definitions
 - #define Kernel "The ArduinoIDE firmware compiled for the ESP32 that controls the execution of the APPs, the screen and keyboard, and manages Wifi and Bluetooth."
 (I know the actual kernel of a ESP32 is the FreeRTOS, but since the firmware actually controls and manages basically everything, even the apps, usage of the pins, I dont care. It will be called the kernel)
 - #define APP(s) "A LUA script interpreted by the Kernel, which runs on a Lua VM, that calls from loading assets and drawing functions to keyboard checks."
 
-# Tasks
+## Tasks
 Since the ESP32 has 2 cores, I can split the tasks with priorities using the FreeRTOS library and the xTaskCreatePinnedToCore.
 For now there are the following tasks:
 - "Kernel" -> The main task. It is the kernel itself, as defined above. Manages the current Lua VM and keyboard, mainly shortcuts, like changing keyboard layouts, capslock and quit current app and return to HOME. And it also manages Toast notifications.
@@ -355,18 +355,19 @@ For now there are the following tasks:
 
 As I've already documented, the kernel already has basic OS functions, Sprites, Texts/Fonts glyphs, basic shapes drawing functions.
 
-# New Features
-## Bluetooth Mouse Support
+## New Features
+### Bluetooth Mouse Support
 For this computer, I decided to add a wireless mouse support. So, when you press a key on the keyboard, the kernel activates the bluetooth and start searching for BLE Mouse Devices nearby. When it finds, a Toast notification appears, so you can confirm the connection or deny it and put that device on a blacklist, cleaned when bluetooth is deactivated.
 The Apps can read and check by the functions OS_GetMousePosition, OS_GetMouseScrollDelta, OS_GetMouseDelta, OS_IsMouse1Pressed and OS_IsMouse2Pressed.
 ![ble_1.jpeg](https://cdn.hackclub.com/01a215aa-99ae-7497-9909-990d164a153d/ble_1.jpeg)
 ![ble_2.jpeg](https://cdn.hackclub.com/01a215aa-9a12-793f-a2f8-53bc46f6b26d/ble_2.jpeg)
 
-## Wifi
+### Wifi
 The kernel can search wifi networks, connect to them and forget them using, of course, the kernel exported functions to the Lua VM. For now, there are no HTTP Requests method, but it will be created later.
 
-## HOME Page
+### HOME Page
 We can now enter our password into the log in screen, enter the HOME and move the mouse, connect to the WIFI and Bluetooth, everything based on a GUI.
+
 # 2026-06-07: Solved new unified board DRC isssues, Prices and Nets
 
 **Total time spent: 2.07 hours**
