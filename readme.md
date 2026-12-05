@@ -26,13 +26,12 @@ Disconnect from AI. Reconnect with own computing thinking.
 - Easy to create your own apps in a Inside IDE and share them within a local network
 
 ## Case
-Designed using Blender and Fusion360, the Case comes with 2 parts: The lower box and lid. Print using PLA material.
-<img width="1920" height="1080" alt="showcase1" src="https://github.com/user-attachments/assets/9f8fb8b2-1c48-4313-a475-5d98bf5664b8" />
-<img width="1672" height="941" alt="showcase2" src="https://github.com/user-attachments/assets/1b20c790-859c-4fdf-b811-f3a025629e3c" />
-<img width="1672" height="941" alt="showcase3" src="https://github.com/user-attachments/assets/8dd505a7-e6fa-4795-80cc-f0375c9ea557" />
+Designed using Fusion360, the Case comes with 2 parts: The lower box and lid. Print using PLA material.
+<img width="1155" height="650" alt="showcase_render_1" src="https://github.com/user-attachments/assets/bf0d2712-9f85-451b-a34c-6cf9e7fba103" />
+<img width="1155" height="650" alt="showcase_render_2" src="https://github.com/user-attachments/assets/b388228e-c979-4264-9998-7e6af2087ed5" />
 
 Assembly:
-<img width="1920" height="1080" alt="assembly" src="https://github.com/user-attachments/assets/6f095d7c-c157-467e-a973-2c73bf19893f" />
+Look the Wiki for assembly manual
 
 ## PCB
 The PCBs were made using KiCad. The board contains the sockets for esp32 and screen and a 3x10 matricial keyboard using push buttons.
