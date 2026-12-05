@@ -1,3 +1,7 @@
+<div align="center">
+<img width="300" height="171" alt="showcase_render_1_transparent_small" src="https://github.com/user-attachments/assets/c5a5a907-792d-4228-8df4-f25b85e4abce" />
+</div>
+
 <h1 align="center">
   Fiscion Razor32
 </h1>
